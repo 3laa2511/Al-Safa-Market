@@ -145,6 +145,26 @@ test('evaluateInvitationAcceptance rejects expired, mismatched, invalid-role, or
   });
   assert.deepEqual(expired, { allowed: false, reason: 'INVITE_EXPIRED' });
 
+  const missingExpiry = evaluateInvitationAcceptance({
+    callerEmail: 'mgr@example.com',
+    inviteEmail: 'mgr@example.com',
+    inviteStatus: 'pending',
+    inviteRole: 'MANAGER',
+    expiresAtMs: null,
+    nowMs: now,
+  });
+  assert.deepEqual(missingExpiry, { allowed: false, reason: 'INVITE_EXPIRY_INVALID' });
+
+  const invalidExpiry = evaluateInvitationAcceptance({
+    callerEmail: 'mgr@example.com',
+    inviteEmail: 'mgr@example.com',
+    inviteStatus: 'pending',
+    inviteRole: 'MANAGER',
+    expiresAtMs: Number.NaN,
+    nowMs: now,
+  });
+  assert.deepEqual(invalidExpiry, { allowed: false, reason: 'INVITE_EXPIRY_INVALID' });
+
   const mismatch = evaluateInvitationAcceptance({
     callerEmail: 'attacker@example.com',
     inviteEmail: 'mgr@example.com',
