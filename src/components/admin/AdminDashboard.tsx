@@ -203,6 +203,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   );
   const isAuthorized = isPrimaryOwner || isDelegatedAdmin;
   const isOwnerRole = isPrimaryOwner || currentAdminRecord?.role === 'OWNER';
+  const canManageOrders =
+    isOwnerRole || Boolean(currentAdminRecord?.permissions?.manageOrders);
   const canViewAuditLogs =
     isOwnerRole || Boolean(currentAdminRecord?.permissions?.viewAuditLogs);
 
@@ -217,7 +219,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   useEffect(() => {
     if (!isAuthorized) return;
-    const unsubOrders = subscribeAdminOrders(setOrders, (err) => console.error(err));
+    const unsubOrders = canManageOrders
+      ? subscribeAdminOrders(setOrders, (err) => console.error(err))
+      : () => {};
     const unsubProds = subscribeAdminProducts(setProducts, (err) => console.error(err));
     const unsubCats = subscribeAdminCategories(setCategories, (err) => console.error(err));
     const unsubPromos = subscribeAdminPromotions(setPromotions, (err) => console.error(err));
@@ -245,7 +249,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       unsubInvites();
       unsubLogs();
     };
-  }, [isAuthorized, isOwnerRole, canViewAuditLogs]);
+  }, [isAuthorized, isOwnerRole, canManageOrders, canViewAuditLogs]);
 
   const handleTabSelect = (tab: AdminTab) => {
     setActiveTab(tab);
