@@ -1,10 +1,10 @@
 /**
- * Post-Blaze Firestore Security Rules Verification Suite (18 Adversarial Cases)
+ * Post-Blaze Firestore Security Rules Verification Suite (19 Adversarial Cases)
  * Covers the full 14-scenario Security Test Matrix plus live admin revocation,
  * own-record read vs list isolation, and percentage discount upper bounds.
  *
  * Requires Firebase Emulator Suite + Java runtime:
- *   firebase emulators:exec --only firestore "npx tsx --test firestore.rules.test.ts"
+ *   firebase emulators:exec --only firestore --project demo-alsafa-market "npx tsx --test firestore.rules.test.ts"
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -36,7 +36,7 @@ const DATABASE_ID = 'ai-studio-f1ec3136-506d-44c5-8b2e-691091ef4259';
 before(async () => {
   const rules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules.upgraded'), 'utf8');
   testEnv = await initializeTestEnvironment({
-    projectId: 'euphoric-practice-x98sv',
+    projectId: 'demo-alsafa-market',
     firestore: {
       rules,
       host: '127.0.0.1',
