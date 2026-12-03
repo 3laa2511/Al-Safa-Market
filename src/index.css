@@ -1,0 +1,89 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --brand-primary: #F97316;
+  --brand-secondary: #FB923C;
+  --brand-accent: #F4A340;
+  --surface-canvas: #F6F7F4;
+  --surface-card: #FFFFFF;
+  --surface-elevated: #EFF1EC;
+  --text-primary: #14171A;
+  --text-secondary: #687078;
+}
+
+.dark {
+  --brand-primary: #F97316;
+  --brand-secondary: #FB923C;
+  --brand-accent: #F4A340;
+  --surface-canvas: #0B0D10;
+  --surface-card: #14181E;
+  --surface-elevated: #1C222B;
+  --text-primary: #F4F5F7;
+  --text-secondary: #9CA3AF;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  html[lang="ar"] {
+    font-family: 'Cairo', 'Tajawal', system-ui, -apple-system, sans-serif;
+  }
+
+  html[lang="en"] {
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+
+  body {
+    background-color: var(--surface-canvas);
+    color: var(--text-primary);
+    overflow-x: clip;
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+}
+
+.font-display {
+  font-family: inherit;
+}
+
+.font-body {
+  font-family: inherit;
+}
+
+.font-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-num {
+  font-family: 'IBM Plex Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+}

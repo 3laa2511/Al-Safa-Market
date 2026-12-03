@@ -1,0 +1,6 @@
+{
+  "name": "الصفا ماركت | Al Safa Market",
+  "description": "متجر الصفا ماركت الإلكتروني لطلب منتجات البقالة والطعام الطازج مع التوصيل المنزلي والدفع عند الاستلام.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

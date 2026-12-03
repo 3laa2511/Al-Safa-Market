@@ -1,0 +1,25 @@
+{
+  "firestore": {
+    "database": "ai-studio-f1ec3136-506d-44c5-8b2e-691091ef4259",
+    "rules": "firestore.rules.upgraded"
+  },
+  "storage": {
+    "rules": "storage.rules"
+  },
+  "functions": [
+    {
+      "source": "functions",
+      "codebase": "default",
+      "ignore": [
+        "node_modules",
+        ".git",
+        "firebase-debug.log",
+        "firebase-debug.*.log",
+        "*.test.ts"
+      ],
+      "predeploy": [
+        "npm --prefix \"$RESOURCE_DIR\" run build"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ar" dir="rtl" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>الصفا ماركت | Al Safa Market</title>
+    <meta
+      name="description"
+      content="متجر الصفا ماركت الإلكتروني لطلب منتجات البقالة والطعام الطازج مع التوصيل المنزلي والدفع عند الاستلام."
+    />
+    <meta property="og:title" content="الصفا ماركت | Al Safa Market" />
+    <meta
+      property="og:description"
+      content="متجر الصفا ماركت الإلكتروني لطلب منتجات البقالة والطعام الطازج مع التوصيل المنزلي والدفع عند الاستلام."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script>
+      (function () {
+        try {
+          var lang = localStorage.getItem('alsafa_lang_v1');
+          if (lang === 'en' || lang === 'ar') {
+            document.documentElement.lang = lang;
+            document.documentElement.dir = lang === 'en' ? 'ltr' : 'rtl';
+          }
+          var theme = localStorage.getItem('alsafa_theme_v1') || 'dark';
+          var isDark =
+            theme === 'dark' ||
+            (theme === 'system' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          if (isDark) {
+            document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&family=IBM+Plex+Mono:wght@500;600&family=Inter:wght@400;500;600;700;800&family=Tajawal:wght@400;500;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#F6F7F4] dark:bg-[#0B0D10] text-[#14171A] dark:text-[#F4F5F7] antialiased selection:bg-[#F97316]/20 selection:text-[#F97316]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

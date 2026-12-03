@@ -1,0 +1,138 @@
+{
+  "entities": {
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Global storefront configuration, dark charcoal/orange theme colors, banners carousel, ordered homepage sections, delivery thresholds, and bilingual store settings.",
+      "type": "object",
+      "properties": {
+        "storeNameAr": { "type": "string" },
+        "storeNameEn": { "type": "string" },
+        "storeSubtitleAr": { "type": "string" },
+        "storeSubtitleEn": { "type": "string" },
+        "logoUrl": { "type": "string" },
+        "logoPath": { "type": "string" },
+        "whatsappNumber": { "type": "string" },
+        "phoneNumber": { "type": "string" },
+        "contactEmail": { "type": "string" },
+        "address": { "type": "string" },
+        "addressEn": { "type": "string" },
+        "openingHours": { "type": "string" },
+        "openingHoursEn": { "type": "string" },
+        "deliveryInfo": { "type": "string" },
+        "deliveryInfoEn": { "type": "string" },
+        "estimatedDeliveryTimeAr": { "type": "string" },
+        "estimatedDeliveryTimeEn": { "type": "string" },
+        "isOpen": { "type": "boolean" },
+        "onlineOrderingEnabled": { "type": "boolean" },
+        "deliveryFee": { "type": "number" },
+        "freeDeliveryThreshold": { "type": "number" },
+        "minimumOrder": { "type": "number" },
+        "deliveryAreas": { "type": "array" },
+        "primaryColor": { "type": "string" },
+        "secondaryColor": { "type": "string" },
+        "accentColor": { "type": "string" },
+        "backgroundColor": { "type": "string" },
+        "surfaceColor": { "type": "string" },
+        "textColor": { "type": "string" },
+        "banners": { "type": "array" },
+        "homepageSections": { "type": "array" },
+        "productsPerRow": { "type": "number" },
+        "defaultSort": { "type": "string" },
+        "showUnavailableProducts": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "Category": {
+      "title": "Category",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "nameAr": { "type": "string" },
+        "nameEn": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "imagePath": { "type": "string" },
+        "isActive": { "type": "boolean" },
+        "sortOrder": { "type": "number" }
+      }
+    },
+    "Product": {
+      "title": "Product",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "nameAr": { "type": "string" },
+        "nameEn": { "type": "string" },
+        "sku": { "type": "string" },
+        "packageSize": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "imagePath": { "type": "string" },
+        "galleryImages": { "type": "array" },
+        "categoryId": { "type": "string" },
+        "price": { "type": "number" },
+        "salePrice": { "type": "number" },
+        "discountType": { "type": "string" },
+        "discountValue": { "type": "number" },
+        "discountStartAt": { "type": "string" },
+        "discountEndAt": { "type": "string" },
+        "trackStock": { "type": "boolean" },
+        "stockQuantity": { "type": "number" },
+        "unit": { "type": "string" },
+        "isActive": { "type": "boolean" },
+        "isAvailable": { "type": "boolean" }
+      }
+    },
+    "Promotion": {
+      "title": "Promotion",
+      "type": "object",
+      "properties": {
+        "titleAr": { "type": "string" },
+        "titleEn": { "type": "string" },
+        "discountType": { "type": "string", "enum": ["percentage", "fixed"] },
+        "discountValue": { "type": "number" },
+        "productIds": { "type": "array" },
+        "startAt": { "type": "string" },
+        "endAt": { "type": "string" },
+        "isActive": { "type": "boolean" }
+      }
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Server-priced customer order created exclusively by submitOrder Cloud Function.",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "string" },
+        "pricingSource": { "type": "string", "enum": ["server"] },
+        "idempotencyKey": { "type": "string" },
+        "subtotal": { "type": "number" },
+        "deliveryFee": { "type": "number" },
+        "total": { "type": "number" },
+        "status": { "type": "string" }
+      }
+    },
+    "AdminUserRecord": {
+      "title": "AdminUserRecord",
+      "description": "Server-managed administrator role and permissions record.",
+      "type": "object"
+    },
+    "AdminInvitationRecord": {
+      "title": "AdminInvitationRecord",
+      "description": "Pending or accepted administrator invitation.",
+      "type": "object"
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Immutable append-only server audit log.",
+      "type": "object"
+    }
+  },
+  "firestore": {
+    "/storeSettings/{settingId}": { "schema": { "$ref": "StoreSettings" } },
+    "/categories/{categoryId}": { "schema": { "$ref": "Category" } },
+    "/products/{productId}": { "schema": { "$ref": "Product" } },
+    "/promotions/{promoId}": { "schema": { "$ref": "Promotion" } },
+    "/orders/{orderId}": { "schema": { "$ref": "Order" } },
+    "/adminUsers/{adminUid}": { "schema": { "$ref": "AdminUserRecord" } },
+    "/adminInvitations/{inviteId}": { "schema": { "$ref": "AdminInvitationRecord" } },
+    "/auditLogs/{logId}": { "schema": { "$ref": "AuditLogEntry" } }
+  }
+}
