@@ -157,7 +157,8 @@ export type InvitationAcceptanceCheckResult =
         | 'INVITE_EMAIL_MISMATCH'
         | 'INVITE_EXPIRED'
         | 'INVITE_INVALID_ROLE'
-        | 'ADMIN_REVOKED_OR_DISABLED';
+        | 'ADMIN_REVOKED_OR_DISABLED'
+        | 'INVITE_EXPIRY_INVALID';
     };
 
 export function evaluateInvitationAcceptance(
@@ -173,7 +174,10 @@ export function evaluateInvitationAcceptance(
   ) {
     return { allowed: false, reason: 'INVITE_EMAIL_MISMATCH' };
   }
-  if (input.expiresAtMs !== null && Number.isFinite(input.expiresAtMs) && nowMs > input.expiresAtMs) {
+  if (input.expiresAtMs === null || !Number.isFinite(input.expiresAtMs)) {
+    return { allowed: false, reason: 'INVITE_EXPIRY_INVALID' };
+  }
+  if (nowMs >= input.expiresAtMs) {
     return { allowed: false, reason: 'INVITE_EXPIRED' };
   }
   if (!isValidDelegatedRole(input.inviteRole)) {
