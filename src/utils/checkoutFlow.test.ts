@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DEFAULT_STORE_SETTINGS } from '../constants/defaults';
-import type { CartItem, CheckoutFormInput, Order } from '../types/market';
+import type { CartItem, CheckoutFormInput } from '../types/market';
 import { executeCheckoutSubmission } from './checkoutFlow';
 import { resolveOrderSubmitError } from './marketLogic';
 
@@ -38,22 +38,19 @@ const TEST_SETTINGS = {
   minimumOrder: 30,
 };
 
-test('Client checkout E2E uses submitOrder when enabled, respects server totals, and avoids real WhatsApp/email side effects until success', async () => {
+test('Client checkout E2E submits to server, respects server totals, and triggers WhatsApp/email only after success', async () => {
   let clearedCart = false;
   let openedWhatsAppUrl: string | null = null;
-  let legacyCalled = false;
   let emailPayloadReceived: Record<string, unknown> | null = null;
 
   const result = await executeCheckoutSubmission({
-    useCloudFunctions: true,
-    trustedFunctionReady: true,
     idempotencyKey: 'idem-client-e2e-1',
     input: TEST_INPUT,
     normalizedPhone: '01012345678',
     items: TEST_CART,
     settings: TEST_SETTINGS,
     lang: 'ar',
-    submitViaFunction: async (payload) => {
+    submitOrder: async (payload) => {
       assert.equal(payload.idempotencyKey, 'idem-client-e2e-1');
       assert.deepEqual(payload.items, [{ productId: 'prod-test-1', quantity: 2 }]);
       return {
@@ -74,10 +71,6 @@ test('Client checkout E2E uses submitOrder when enabled, respects server totals,
         ],
       };
     },
-    createLegacyOrder: async () => {
-      legacyCalled = true;
-      return 'unused';
-    },
     notifyOrder: async (payload) => {
       emailPayloadReceived = payload;
       return { sent: false };
@@ -89,7 +82,6 @@ test('Client checkout E2E uses submitOrder when enabled, respects server totals,
     openedWhatsAppUrl = result.whatsappUrl;
   }
 
-  assert.equal(legacyCalled, false);
   assert.equal(result.serverVerified, true);
   assert.equal(result.order.total, 60);
   assert.equal(result.order.pricingSource, 'server');
@@ -98,7 +90,7 @@ test('Client checkout E2E uses submitOrder when enabled, respects server totals,
   assert.equal((emailPayloadReceived as Record<string, unknown> | null)?.total, 60);
 });
 
-test('Client checkout E2E preserves cart and NEVER opens WhatsApp when submitOrder fails', async () => {
+test('Client checkout E2E preserves cart and NEVER opens WhatsApp or sends email when submitOrder fails', async () => {
   let clearedCart = false;
   let openedWhatsApp = false;
   let emailCalled = false;
@@ -107,18 +99,15 @@ test('Client checkout E2E preserves cart and NEVER opens WhatsApp when submitOrd
     async () => {
       try {
         const res = await executeCheckoutSubmission({
-          useCloudFunctions: true,
-          trustedFunctionReady: true,
           idempotencyKey: 'idem-client-e2e-fail',
           input: TEST_INPUT,
           normalizedPhone: '01012345678',
           items: TEST_CART,
           settings: TEST_SETTINGS,
           lang: 'en',
-          submitViaFunction: async () => {
+          submitOrder: async () => {
             throw new Error('INSUFFICIENT_STOCK:prod-rice');
           },
-          createLegacyOrder: async () => 'unused',
           notifyOrder: async () => {
             emailCalled = true;
             return { sent: true };
@@ -140,31 +129,8 @@ test('Client checkout E2E preserves cart and NEVER opens WhatsApp when submitOrd
   assert.equal(emailCalled, false);
 });
 
-test('Legacy client checkout E2E works against legacy rules when Cloud Functions flag is false', async () => {
-  let persistedLegacy: Omit<Order, 'id' | 'createdAt' | 'updatedAt'> | null = null;
-
-  const result = await executeCheckoutSubmission({
-    useCloudFunctions: false,
-    trustedFunctionReady: false,
-    idempotencyKey: 'unused-legacy',
-    input: TEST_INPUT,
-    normalizedPhone: '01012345678',
-    items: TEST_CART,
-    settings: TEST_SETTINGS,
-    lang: 'ar',
-    submitViaFunction: async () => {
-      throw new Error('SHOULD_NOT_CALL_FUNCTIONS');
-    },
-    createLegacyOrder: async (payload) => {
-      persistedLegacy = payload;
-      return 'ord-legacy-1';
-    },
-    notifyOrder: async () => ({ sent: false }),
-  });
-
-  assert.equal(result.serverVerified, false);
-  assert.ok(persistedLegacy);
-  assert.equal((persistedLegacy as Omit<Order, 'id' | 'createdAt' | 'updatedAt'>).total, 70);
-  // Legacy order snapshots omit `pricingSource` to satisfy legacy /firestore.rules `hasOnly` allowlist
-  assert.equal((persistedLegacy as Omit<Order, 'id' | 'createdAt' | 'updatedAt'>).pricingSource, undefined);
+test('resolveOrderSubmitError translates SUPABASE_NOT_CONFIGURED cleanly in both Arabic and English', () => {
+  const err = new Error('SUPABASE_NOT_CONFIGURED');
+  assert.match(resolveOrderSubmitError(err, 'en'), /Supabase keys/i);
+  assert.match(resolveOrderSubmitError(err, 'ar'), /Supabase/);
 });

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Info, Shield, ShieldCheck, UserPlus, XCircle } from 'lucide-react';
+import { Shield, ShieldCheck, UserPlus, XCircle } from 'lucide-react';
 import {
   ADMIN_ROLE_OPTIONS,
   AUTHORIZED_ADMIN_EMAIL,
@@ -7,11 +7,10 @@ import {
 } from '../../constants/defaults';
 import { usePreferences } from '../../contexts/PreferencesContext';
 import {
-  CLOUD_FUNCTIONS_ENABLED,
-  inviteAdminViaFunction,
-  revokeAdminAccessViaFunction,
-  updateAdminRoleViaFunction,
-} from '../../firebase/functionsService';
+  inviteAdmin,
+  revokeAdminAccess,
+  updateAdminRole,
+} from '../../services/storeService';
 import type {
   AdminInvitationRecord,
   AdminPermissionKey,
@@ -63,14 +62,10 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
 
   const handleInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!CLOUD_FUNCTIONS_ENABLED) {
-      onNotify('err', t.admin.administrators.functionsRequiredTitle);
-      return;
-    }
     if (!email.trim()) return;
     setSubmitting(true);
     try {
-      await inviteAdminViaFunction({
+      await inviteAdmin({
         email: email.trim().toLowerCase(),
         displayName: displayName.trim(),
         role,
@@ -87,11 +82,10 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
   };
 
   const handleToggleDisable = async (admin: AdminUserRecord) => {
-    if (!CLOUD_FUNCTIONS_ENABLED) return;
     setSubmitting(true);
     try {
       const nextStatus = admin.status === 'active' ? 'disabled' : 'active';
-      await updateAdminRoleViaFunction({
+      await updateAdminRole({
         targetUid: admin.uid,
         role: admin.role,
         permissions: admin.permissions,
@@ -106,10 +100,9 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
   };
 
   const handleRevoke = async (payload: { targetUid?: string; invitationId?: string }) => {
-    if (!CLOUD_FUNCTIONS_ENABLED) return;
     setSubmitting(true);
     try {
-      await revokeAdminAccessViaFunction(payload);
+      await revokeAdminAccess(payload);
       onNotify('ok', t.admin.actionSavedSuccess);
     } catch {
       onNotify('err', t.admin.actionErrorGeneric);
@@ -133,19 +126,6 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
 
   return (
     <div className="space-y-6">
-      {!CLOUD_FUNCTIONS_ENABLED && (
-        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-start gap-3">
-          <Info className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
-          <div>
-            <strong className="block font-bold mb-0.5">
-              {t.admin.administrators.functionsRequiredTitle}
-            </strong>
-            <p className="leading-relaxed opacity-90">
-              {t.admin.administrators.functionsRequiredBody}
-            </p>
-          </div>
-        </div>
-      )}
 
       {/* Primary Owner Card */}
       <div className="bg-white dark:bg-[#14181E] rounded-2xl border border-[#F97316]/30 p-5 flex flex-wrap items-center justify-between gap-4">
@@ -190,11 +170,10 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
               type="email"
               dir="ltr"
               required
-              disabled={!CLOUD_FUNCTIONS_ENABLED}
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="manager@gmail.com"
-              className={`${INPUT_CLASS} text-left disabled:opacity-50`}
+              placeholder="manager@example.com"
+              className={`${INPUT_CLASS} text-left`}
             />
           </div>
           <div>
@@ -203,10 +182,9 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
             </label>
             <input
               type="text"
-              disabled={!CLOUD_FUNCTIONS_ENABLED}
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              className={`${INPUT_CLASS} disabled:opacity-50`}
+              className={INPUT_CLASS}
             />
           </div>
           <div>
@@ -214,10 +192,9 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
               {t.admin.administrators.roleLabel}
             </label>
             <select
-              disabled={!CLOUD_FUNCTIONS_ENABLED}
               value={role}
               onChange={(e) => handleRoleSelect(e.target.value as AdminRole)}
-              className={`${INPUT_CLASS} disabled:opacity-50`}
+              className={INPUT_CLASS}
             >
               {ADMIN_ROLE_OPTIONS.filter((r) => r !== 'OWNER').map((r) => (
                 <option key={r} value={r}>
@@ -244,7 +221,7 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
                 >
                   <input
                     type="checkbox"
-                    disabled={!CLOUD_FUNCTIONS_ENABLED || isLockedAdminPerm}
+                    disabled={isLockedAdminPerm}
                     checked={isLockedAdminPerm ? false : Boolean(permissions[key])}
                     onChange={(e) => {
                       if (isLockedAdminPerm) return;
@@ -262,7 +239,7 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
         <div className="flex justify-end">
           <button
             type="submit"
-            disabled={!CLOUD_FUNCTIONS_ENABLED || submitting}
+            disabled={submitting}
             className="min-h-[42px] px-5 py-2 rounded-xl bg-[#F97316] hover:bg-[#EA580C] text-white text-sm font-bold flex items-center gap-2 disabled:opacity-45 cursor-pointer"
           >
             <UserPlus className="w-4 h-4" />
@@ -304,7 +281,7 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
                             : t.admin.administrators.statusRevoked}
                       </span>
                     </div>
-                    {!isPrimary && CLOUD_FUNCTIONS_ENABLED && (
+                    {!isPrimary && (
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
@@ -358,7 +335,7 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
                           : t.admin.administrators.statusRevoked}
                     </span>
                   </div>
-                  {inv.status === 'pending' && CLOUD_FUNCTIONS_ENABLED && (
+                  {inv.status === 'pending' && (
                     <button
                       type="button"
                       disabled={submitting}

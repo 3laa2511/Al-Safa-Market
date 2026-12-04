@@ -2,13 +2,6 @@ export const AUTHORIZED_ADMIN_EMAIL = 'alaa.moagaza2016@gmail.com';
 
 const ORDER_NUMBER_REGEX = /^SF-\d{6}-\d{4}$/;
 const EGYPT_MOBILE_REGEX = /^01[0125][0-9]{8}$/;
-const ALLOWED_ADMIN_ROLES = new Set([
-  'OWNER',
-  'MANAGER',
-  'CATALOG_EDITOR',
-  'ORDER_MANAGER',
-  'SUPPORT_VIEWER',
-]);
 
 export interface OrderNotifyItemInput {
   name: string;
@@ -250,7 +243,8 @@ export class OrderNotifyRateLimiter {
 export function isAllowedNotifyOrigin(
   originHeader: string | undefined,
   refererHeader: string | undefined,
-  configuredAppUrl: string | undefined
+  configuredAppUrl: string | undefined,
+  requestHost?: string | undefined
 ): boolean {
   const rawAppUrl = (configuredAppUrl || '').trim();
   if (!rawAppUrl || rawAppUrl === 'MY_APP_URL') {
@@ -270,34 +264,13 @@ export function isAllowedNotifyOrigin(
   }
 
   try {
-    const candidateOrigin = new URL(candidate).origin.toLowerCase();
+    const parsed = new URL(candidate);
+    const candidateOrigin = parsed.origin.toLowerCase();
     if (candidateOrigin === expectedOrigin) return true;
-    const host = new URL(candidate).hostname.toLowerCase();
+    const cleanHost = (requestHost || '').trim().toLowerCase();
+    if (cleanHost && parsed.host.toLowerCase() === cleanHost) return true;
+    const host = parsed.hostname.toLowerCase();
     return host === 'localhost' || host === '127.0.0.1';
-  } catch {
-    return false;
-  }
-}
-
-export interface IdentityLookupUser {
-  email?: string;
-  emailVerified?: boolean;
-  customAttributes?: string;
-}
-
-export function isAuthorizedIdentityLookupUser(user: IdentityLookupUser | undefined): boolean {
-  if (!user || !user.email || !user.emailVerified) return false;
-  const email = user.email.trim().toLowerCase();
-  if (email === AUTHORIZED_ADMIN_EMAIL) return true;
-
-  if (!user.customAttributes) return false;
-  try {
-    const claims = JSON.parse(user.customAttributes) as Record<string, unknown>;
-    if (claims.isAdmin !== true) return false;
-    if (typeof claims.adminRole !== 'string' || !ALLOWED_ADMIN_ROLES.has(claims.adminRole)) {
-      return false;
-    }
-    return true;
   } catch {
     return false;
   }

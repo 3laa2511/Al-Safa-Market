@@ -3,9 +3,9 @@ import { Image as ImageIcon, Loader2, RefreshCw, Trash2, Upload } from 'lucide-r
 import { usePreferences } from '../../contexts/PreferencesContext';
 import {
   deleteStorageObjectByPath,
-  uploadImageToFirebaseStorage,
+  uploadImageToSupabaseStorage,
   type StorageFolderCategory,
-} from '../../firebase/storageService';
+} from '../../services/storageService';
 import { SmartImage } from '../SmartImage';
 
 interface ImageUploadFieldProps {
@@ -50,7 +50,7 @@ export const ImageUploadField: React.FC<ImageUploadFieldProps> = ({
     const previousPath = storagePath;
 
     try {
-      const result = await uploadImageToFirebaseStorage({
+      const result = await uploadImageToSupabaseStorage({
         file,
         folder,
         entityId,

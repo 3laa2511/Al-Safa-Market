@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
-  Info,
   Plus,
   Save,
   Star,
@@ -17,8 +16,7 @@ import {
   GENERATED_IMAGES,
 } from '../../constants/defaults';
 import { usePreferences } from '../../contexts/PreferencesContext';
-import { saveStoreSettings, updateProductFlagsInline } from '../../firebase/firestoreService';
-import { EXTENDED_FIRESTORE_SCHEMA_ENABLED } from '../../firebase/functionsService';
+import { saveStoreSettings, updateProductFlagsInline } from '../../services/storeService';
 import type {
   HomepageSectionConfig,
   Product,
@@ -152,16 +150,6 @@ export const AdminHomepageTab: React.FC<AdminHomepageTabProps> = ({
 
   return (
     <div className="space-y-6">
-      {!EXTENDED_FIRESTORE_SCHEMA_ENABLED && (
-        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-start gap-3">
-          <Info className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
-          <div>
-            <strong className="block font-bold mb-0.5">{t.admin.starterTierNoticeTitle}</strong>
-            <p className="leading-relaxed opacity-90">{t.admin.starterTierNoticeBody}</p>
-          </div>
-        </div>
-      )}
-
       <form onSubmit={handleSave} className="space-y-6">
         {/* Promo Banner Carousel Manager */}
         <div className="bg-white dark:bg-[#14181E] rounded-2xl border border-[#E2E5E0] dark:border-white/10 p-5 sm:p-6 space-y-5">

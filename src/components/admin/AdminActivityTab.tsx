@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Activity, Info, Search } from 'lucide-react';
+import { Activity, Search } from 'lucide-react';
 import { usePreferences } from '../../contexts/PreferencesContext';
-import { CLOUD_FUNCTIONS_ENABLED } from '../../firebase/functionsService';
 import type { AuditLogEntry } from '../../types/market';
 import { formatDateTime } from '../../utils/marketLogic';
 
@@ -36,13 +35,6 @@ export const AdminActivityTab: React.FC<AdminActivityTabProps> = ({ logs }) => {
 
   return (
     <div className="space-y-5">
-      {!CLOUD_FUNCTIONS_ENABLED && (
-        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-start gap-3">
-          <Info className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
-          <p className="leading-relaxed">{t.admin.activity.functionsRequiredHint}</p>
-        </div>
-      )}
-
       <div className="bg-white dark:bg-[#14181E] rounded-2xl border border-[#E2E5E0] dark:border-white/10 p-4 sm:p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>

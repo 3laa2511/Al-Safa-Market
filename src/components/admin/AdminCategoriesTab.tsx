@@ -8,8 +8,8 @@ import {
   getLocalizedCategoryName,
   hasMissingEnglishTranslation,
 } from '../../utils/marketLogic';
-import { createCategory, deleteCategory, updateCategory } from '../../firebase/firestoreService';
-import { deleteStorageObjectByPath } from '../../firebase/storageService';
+import { createCategory, deleteCategory, updateCategory } from '../../services/storeService';
+import { deleteStorageObjectByPath } from '../../services/storageService';
 import { SmartImage } from '../SmartImage';
 import { ImageUploadField } from './ImageUploadField';
 
@@ -133,8 +133,11 @@ export const AdminCategoriesTab: React.FC<AdminCategoriesTabProps> = ({
       }
       onNotify('ok', t.admin.categories.deletedMsg);
       setConfirmDelete(null);
-    } catch {
-      onNotify('err', t.admin.actionErrorGeneric);
+    } catch (err) {
+      const msg = err instanceof Error && err.message.includes('CATEGORY_HAS_PRODUCTS')
+        ? t.admin.categories.blockedDeleteTitle
+        : t.admin.actionErrorGeneric;
+      onNotify('err', msg);
     } finally {
       setSaving(false);
     }

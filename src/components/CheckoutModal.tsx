@@ -21,12 +21,7 @@ import {
   validateCheckoutInput,
 } from '../utils/marketLogic';
 import { executeCheckoutSubmission } from '../utils/checkoutFlow';
-import { createPublicOrder } from '../firebase/firestoreService';
-import {
-  CLOUD_FUNCTIONS_ENABLED,
-  submitOrderViaFunction,
-  TRUSTED_ORDER_FUNCTION_READY,
-} from '../firebase/functionsService';
+import { submitOrderToServer } from '../services/storeService';
 
 interface CheckoutModalProps {
   isOpen: boolean;
@@ -132,16 +127,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
     try {
       const completedResult = await executeCheckoutSubmission({
-        useCloudFunctions: CLOUD_FUNCTIONS_ENABLED,
-        trustedFunctionReady: TRUSTED_ORDER_FUNCTION_READY,
         idempotencyKey: stableIdempotencyKey,
         input: candidateInput,
         normalizedPhone: validation.normalizedPhone,
         items,
         settings,
         lang,
-        submitViaFunction: submitOrderViaFunction,
-        createLegacyOrder: createPublicOrder,
+        submitOrder: submitOrderToServer,
         notifyOrder: async (payload) => {
           const notifyRes = await fetch('/api/orders/notify', {
             method: 'POST',

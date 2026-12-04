@@ -10,7 +10,17 @@ import type {
   StoreSettings,
 } from '../types/market';
 
-export const AUTHORIZED_ADMIN_EMAIL = 'Alaa.moagaza2016@gmail.com';
+const envOwnerEmail = (
+  typeof import.meta !== 'undefined' &&
+  (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_ADMIN_PRIMARY_OWNER_EMAIL
+    ? String(
+        (import.meta as { env?: Record<string, string | undefined> }).env
+          ?.VITE_ADMIN_PRIMARY_OWNER_EMAIL
+      )
+    : ''
+).trim();
+
+export const AUTHORIZED_ADMIN_EMAIL = envOwnerEmail || 'Alaa.moagaza2016@gmail.com';
 
 export const PRODUCT_UNITS = ['قطعة', 'كيلوجرام', 'نصف كيلو', 'لتر', 'عبوة', 'كرتونة', 'ربطة'];
 

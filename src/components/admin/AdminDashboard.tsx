@@ -1,14 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import type { User } from 'firebase/auth';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
 import {
   Activity,
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
   FolderTree,
+  Info,
   LayoutDashboard,
   LayoutTemplate,
   LogOut,
+  Mail,
   Menu,
   Package,
   Palette,
@@ -22,9 +25,7 @@ import {
   Sparkles,
   Trash2,
   X,
-  AlertTriangle,
 } from 'lucide-react';
-import { AUTHORIZED_ADMIN_EMAIL } from '../../constants/defaults';
 import { usePreferences } from '../../contexts/PreferencesContext';
 import { interpolate } from '../../i18n/translations';
 import type {
@@ -39,31 +40,21 @@ import type {
   Promotion,
   StoreSettings,
 } from '../../types/market';
+import { formatCurrency, getPromotionStatus } from '../../utils/marketLogic';
 import {
-  formatCurrency,
-  getPromotionStatus,
-  hasAdminPermission,
-  isAuthorizedAdminEmail,
-} from '../../utils/marketLogic';
-import { signInAdminWithGoogle, signOutAdmin } from '../../firebase/config';
+  isSupabaseClientConfigured,
+  signInAdminWithEmail,
+  signInAdminWithGoogle,
+  signOutAdmin,
+} from '../../services/supabaseClient';
 import {
+  ADMIN_MUTATED_EVENT,
+  fetchAdminWorkspace,
   removeDemoCatalog,
   saveStoreSettings,
   seedDemoCatalogAndSettings,
-  subscribeAdminCategories,
-  subscribeAdminInvitations,
-  subscribeAdminOrders,
-  subscribeAdminProducts,
-  subscribeAdminPromotions,
-  subscribeAdminUsers,
-  subscribeAuditLogs,
-  subscribeOwnAdminRecord,
-} from '../../firebase/firestoreService';
-import {
-  acceptAdminInvitationViaFunction,
-  CLOUD_FUNCTIONS_ENABLED,
-  EXTENDED_FIRESTORE_SCHEMA_ENABLED,
-} from '../../firebase/functionsService';
+  type AuthenticatedAdminProfile,
+} from '../../services/storeService';
 import { ThemeLanguageControls } from '../ThemeLanguageControls';
 import { AdminOrdersTab } from './AdminOrdersTab';
 import { AdminProductsTab } from './AdminProductsTab';
@@ -100,9 +91,6 @@ interface AdminDashboardProps {
 
 function getOrderTimestampMs(createdAt: unknown): number {
   if (!createdAt) return Date.now();
-  if (typeof createdAt === 'object' && createdAt !== null && 'toMillis' in createdAt) {
-    return (createdAt as { toMillis: () => number }).toMillis();
-  }
   if (typeof createdAt === 'string') {
     const parsed = Date.parse(createdAt);
     return Number.isFinite(parsed) ? parsed : Date.now();
@@ -132,18 +120,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [period, setPeriod] = useState<PeriodFilter>('30d');
   const [openCreateProductSignal, setOpenCreateProductSignal] = useState(0);
 
+  const [adminProfile, setAdminProfile] = useState<AuthenticatedAdminProfile | null>(null);
+  const [sessionChecked, setSessionChecked] = useState(false);
+  const [sessionDenied, setSessionDenied] = useState(false);
+
+  const [workspaceSettings, setWorkspaceSettings] = useState<StoreSettings | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [promotions, setPromotions] = useState<Promotion[]>([]);
   const [adminUsers, setAdminUsers] = useState<AdminUserRecord[]>([]);
-  const [ownAdminRecord, setOwnAdminRecord] = useState<AdminUserRecord | null>(null);
   const [adminInvitations, setAdminInvitations] = useState<AdminInvitationRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
 
   const [emailStatus, setEmailStatus] = useState<EmailServiceStatus | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
   const [seedingDemo, setSeedingDemo] = useState(false);
   const [togglingOpen, setTogglingOpen] = useState(false);
   const [confirmClearDemo, setConfirmClearDemo] = useState(false);
@@ -164,88 +158,66 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }, 3500);
   };
 
-  const isPrimaryOwner = Boolean(
-    user && user.emailVerified && isAuthorizedAdminEmail(user.email, AUTHORIZED_ADMIN_EMAIL)
-  );
-
-  useEffect(() => {
-    if (!user || !user.emailVerified || !CLOUD_FUNCTIONS_ENABLED) {
-      setOwnAdminRecord(null);
+  const hydrateWorkspace = useCallback(async () => {
+    if (!user) {
+      setAdminProfile(null);
+      setSessionChecked(true);
+      setSessionDenied(false);
       return;
     }
-    const unsubOwn = subscribeOwnAdminRecord(
-      user.uid,
-      (record) => setOwnAdminRecord(record),
-      (err) => console.error(err)
-    );
-    return () => unsubOwn();
+
+    try {
+      const workspace = await fetchAdminWorkspace();
+      setAdminProfile(workspace.admin);
+      setWorkspaceSettings(workspace.settings);
+      setCategories(workspace.categories);
+      setProducts(workspace.products);
+      setPromotions(workspace.promotions);
+      setOrders(workspace.orders);
+      setAdminUsers(workspace.adminUsers);
+      setAdminInvitations(workspace.adminInvitations);
+      setAuditLogs(workspace.auditLogs);
+      setSessionDenied(false);
+      setSessionChecked(true);
+    } catch {
+      setAdminProfile(null);
+      setSessionDenied(true);
+      setSessionChecked(true);
+    }
   }, [user]);
 
-  const currentAdminRecord = useMemo(() => {
-    if (!user) return null;
-    return (
-      ownAdminRecord ||
-      adminUsers.find(
-        (a) =>
-          a.uid === user.uid ||
-          a.email.toLowerCase() === (user.email || '').toLowerCase()
-      ) ||
-      null
-    );
-  }, [user, ownAdminRecord, adminUsers]);
-
-  const isDelegatedAdmin = Boolean(
-    CLOUD_FUNCTIONS_ENABLED &&
-      user &&
-      user.emailVerified &&
-      currentAdminRecord &&
-      currentAdminRecord.status === 'active'
-  );
-  const isAuthorized = isPrimaryOwner || isDelegatedAdmin;
-  const isOwnerRole = isPrimaryOwner || currentAdminRecord?.role === 'OWNER';
-  const canViewAuditLogs =
-    isOwnerRole || Boolean(currentAdminRecord?.permissions?.viewAuditLogs);
-
   useEffect(() => {
-    if (!user || !user.emailVerified || !CLOUD_FUNCTIONS_ENABLED) return;
-    if (!isPrimaryOwner && !currentAdminRecord) {
-      acceptAdminInvitationViaFunction().catch(() => {
-        // Not invited; authorization check handles rejection cleanly
-      });
+    if (!user) {
+      setAdminProfile(null);
+      setSessionDenied(false);
+      setSessionChecked(true);
+      return;
     }
-  }, [user, isPrimaryOwner, currentAdminRecord]);
+    setSessionChecked(false);
+    void hydrateWorkspace();
+
+    const onAdminMutated = () => {
+      void hydrateWorkspace();
+    };
+    window.addEventListener(ADMIN_MUTATED_EVENT, onAdminMutated);
+
+    const pollTimer = window.setInterval(() => {
+      void hydrateWorkspace();
+    }, 30000);
+
+    return () => {
+      window.removeEventListener(ADMIN_MUTATED_EVENT, onAdminMutated);
+      window.clearInterval(pollTimer);
+    };
+  }, [user, hydrateWorkspace]);
 
   useEffect(() => {
-    if (!isAuthorized) return;
-    const unsubOrders = subscribeAdminOrders(setOrders, (err) => console.error(err));
-    const unsubProds = subscribeAdminProducts(setProducts, (err) => console.error(err));
-    const unsubCats = subscribeAdminCategories(setCategories, (err) => console.error(err));
-    const unsubPromos = subscribeAdminPromotions(setPromotions, (err) => console.error(err));
-    const unsubAdmins = isOwnerRole
-      ? subscribeAdminUsers(setAdminUsers, (err) => console.error(err))
-      : () => {};
-    const unsubInvites = isOwnerRole
-      ? subscribeAdminInvitations(setAdminInvitations, (err) => console.error(err))
-      : () => {};
-    const unsubLogs = canViewAuditLogs
-      ? subscribeAuditLogs(setAuditLogs, (err) => console.error(err))
-      : () => {};
-
+    if (!adminProfile) return;
     fetch('/api/email/status')
       .then((r) => r.json())
       .then((data) => setEmailStatus(data as EmailServiceStatus))
       .catch(() => setEmailStatus({ configured: false, mode: 'unconfigured' }));
-
-    return () => {
-      unsubOrders();
-      unsubProds();
-      unsubCats();
-      unsubPromos();
-      unsubAdmins();
-      unsubInvites();
-      unsubLogs();
-    };
-  }, [isAuthorized, isOwnerRole, canViewAuditLogs]);
+  }, [adminProfile]);
 
   const handleTabSelect = (tab: AdminTab) => {
     setActiveTab(tab);
@@ -261,6 +233,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const handleGoogleSignIn = async () => {
+    if (!isSupabaseClientConfigured) {
+      setAuthError(t.admin.supabaseNotConfiguredBody);
+      return;
+    }
     setSigningIn(true);
     setAuthError(null);
     try {
@@ -272,6 +248,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setSigningIn(false);
     }
   };
+
+  const handleEmailSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSupabaseClientConfigured) {
+      setAuthError(t.admin.supabaseNotConfiguredBody);
+      return;
+    }
+    if (!loginEmail.trim() || !loginPassword) return;
+    setSigningIn(true);
+    setAuthError(null);
+    try {
+      await signInAdminWithEmail(loginEmail.trim(), loginPassword);
+    } catch (err) {
+      console.error(err);
+      setAuthError(
+        err instanceof Error && err.message ? err.message : t.errors.generic
+      );
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const activeSettings = workspaceSettings ?? settings;
 
   const handleSeedDemo = async () => {
     setSeedingDemo(true);
@@ -288,7 +287,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleRemoveDemo = async () => {
     setSeedingDemo(true);
     try {
-      await removeDemoCatalog(categories, products);
+      await removeDemoCatalog();
       setConfirmClearDemo(false);
       showToast('ok', t.admin.actionSavedSuccess);
     } catch {
@@ -302,7 +301,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (togglingOpen) return;
     setTogglingOpen(true);
     try {
-      await saveStoreSettings({ ...settings, isOpen: !settings.isOpen });
+      await saveStoreSettings({ ...activeSettings, isOpen: !activeSettings.isOpen });
       showToast('ok', t.admin.actionSavedSuccess);
     } catch {
       showToast('err', t.admin.actionErrorGeneric);
@@ -358,10 +357,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [products, categories]
   );
 
-  const storeName = lang === 'en' ? settings.storeNameEn : settings.storeNameAr;
+  const storeName = lang === 'en' ? activeSettings.storeNameEn : activeSettings.storeNameAr;
   const BackArrow = dir === 'rtl' ? ArrowRight : ArrowLeft;
 
-  if (!authReady) {
+  if (!authReady || (user && !sessionChecked)) {
     return (
       <div
         dir={dir}
@@ -381,7 +380,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         className="min-h-screen bg-[#F6F7F4] dark:bg-[#0B0D10] text-[#14171A] dark:text-[#F4F5F7] flex flex-col items-center justify-center p-6 gap-4"
       >
         <ThemeLanguageControls />
-        <div className="max-w-md w-full bg-white dark:bg-[#14181E] border border-[#E2E5E0] dark:border-white/10 rounded-2xl p-8 shadow-sm space-y-6 text-center">
+        <div className="max-w-md w-full bg-white dark:bg-[#14181E] border border-[#E2E5E0] dark:border-white/10 rounded-2xl p-8 shadow-sm space-y-5 text-center">
           <div>
             <span className="inline-flex w-12 h-12 rounded-xl bg-[#F97316] text-white items-center justify-center font-display font-extrabold text-xl mb-3">
               {t.brand.emblemChar}
@@ -394,6 +393,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </p>
           </div>
 
+          {!isSupabaseClientConfigured && (
+            <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs text-start flex items-start gap-2.5">
+              <Info className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+              <div className="space-y-0.5">
+                <strong className="block font-bold">{t.admin.supabaseNotConfiguredTitle}</strong>
+                <p className="opacity-90 leading-relaxed">{t.admin.supabaseNotConfiguredBody}</p>
+              </div>
+            </div>
+          )}
+
           {authError && (
             <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-700/40 text-red-700 dark:text-red-200 text-xs">
               {authError}
@@ -402,9 +411,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <button
             type="button"
-            disabled={signingIn}
+            disabled={signingIn || !isSupabaseClientConfigured}
             onClick={handleGoogleSignIn}
-            className="w-full min-h-[46px] px-4 py-2.5 rounded-xl border border-[#D5D9D2] dark:border-white/15 bg-white dark:bg-[#1C222B] hover:bg-[#F6F7F4] dark:hover:bg-[#232A36] font-semibold text-sm flex items-center justify-center gap-3 shadow-xs cursor-pointer transition-colors"
+            className="w-full min-h-[46px] px-4 py-2.5 rounded-xl border border-[#D5D9D2] dark:border-white/15 bg-white dark:bg-[#1C222B] hover:bg-[#F6F7F4] dark:hover:bg-[#232A36] font-semibold text-sm flex items-center justify-center gap-3 shadow-xs cursor-pointer disabled:opacity-50 transition-colors"
           >
             <svg className="w-5 h-5 shrink-0" viewBox="0 0 48 48" aria-hidden="true">
               <path
@@ -427,6 +436,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <span>{signingIn ? t.common.loading : t.admin.googleSignInBtn}</span>
           </button>
 
+          <form
+            onSubmit={handleEmailSignIn}
+            className="pt-4 border-t border-[#E2E5E0] dark:border-white/10 space-y-3 text-start"
+          >
+            <p className="text-xs font-semibold text-[#687078] dark:text-[#9CA3AF] text-center">
+              {t.admin.emailSignInTitle}
+            </p>
+            <div>
+              <label className="block text-xs font-bold mb-1">{t.admin.emailLabel}</label>
+              <input
+                type="email"
+                dir="ltr"
+                required
+                disabled={!isSupabaseClientConfigured || signingIn}
+                value={loginEmail}
+                onChange={(e) => setLoginEmail(e.target.value)}
+                placeholder="owner@example.com"
+                className="w-full h-10 px-3 rounded-xl bg-white dark:bg-[#1C222B] border border-[#D5D9D2] dark:border-white/15 text-sm text-left disabled:opacity-50"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold mb-1">{t.admin.passwordLabel}</label>
+              <input
+                type="password"
+                dir="ltr"
+                required
+                disabled={!isSupabaseClientConfigured || signingIn}
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+                className="w-full h-10 px-3 rounded-xl bg-white dark:bg-[#1C222B] border border-[#D5D9D2] dark:border-white/15 text-sm text-left disabled:opacity-50"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={signingIn || !isSupabaseClientConfigured}
+              className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#F97316] hover:bg-[#EA580C] text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <Mail className="w-4 h-4" />
+              <span>{t.admin.emailSignInBtn}</span>
+            </button>
+          </form>
+
           <button
             type="button"
             onClick={onBackToStore}
@@ -439,7 +490,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
   }
 
-  if (!isAuthorized) {
+  if (sessionDenied || !adminProfile) {
     return (
       <div
         dir={dir}
@@ -473,8 +524,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
   }
 
+  const isOwnerRole = adminProfile.isPrimaryOwner || adminProfile.role === 'OWNER';
   const can = (perm: AdminPermissionKey) =>
-    hasAdminPermission(user.email, currentAdminRecord, perm);
+    isOwnerRole || Boolean(adminProfile.permissions?.[perm]);
 
   const navItems: Array<{
     id: AdminTab;
@@ -534,13 +586,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       id: 'administrators',
       label: t.admin.tabs.administrators,
       icon: <ShieldCheck className="w-4 h-4" />,
-      allowed: isPrimaryOwner || currentAdminRecord?.role === 'OWNER',
+      allowed: isOwnerRole || can('manageAdmins'),
     },
     {
       id: 'activity',
       label: t.admin.tabs.activity,
       icon: <Activity className="w-4 h-4" />,
-      allowed: isPrimaryOwner || currentAdminRecord?.role === 'OWNER' || can('viewAuditLogs'),
+      allowed: isOwnerRole || can('viewAuditLogs'),
     },
   ];
 
@@ -745,13 +797,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <main className="flex-1 p-4 sm:p-6 max-w-6xl w-full mx-auto space-y-6">
           {activeTab === 'overview' && (
             <div className="space-y-6">
-              {!EXTENDED_FIRESTORE_SCHEMA_ENABLED && (
-                <div className="bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4 text-xs text-amber-800 dark:text-amber-200 space-y-1">
-                  <strong className="font-bold block">{t.admin.starterTierNoticeTitle}</strong>
-                  <p className="opacity-90 leading-relaxed">{t.admin.starterTierNoticeBody}</p>
-                </div>
-              )}
-
               {/* Demo Data Management Card */}
               <div className="bg-white dark:bg-[#14181E] rounded-2xl border border-[#E2E5E0] dark:border-white/10 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="space-y-1">
@@ -942,10 +987,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </span>
                       <strong
                         className={`text-sm font-bold ${
-                          settings.isOpen ? 'text-emerald-500' : 'text-red-500'
+                          activeSettings.isOpen ? 'text-emerald-500' : 'text-red-500'
                         }`}
                       >
-                        {settings.isOpen ? t.common.open : t.common.closed}
+                        {activeSettings.isOpen ? t.common.open : t.common.closed}
                       </strong>
                     </div>
                     <button
@@ -954,11 +999,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       onClick={handleQuickToggleOpen}
                       aria-label={t.admin.overview.storeOnlineStatus}
                       className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
-                        settings.isOpen ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'
+                        activeSettings.isOpen ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'
                       }`}
                     >
                       <Power className="w-3.5 h-3.5" />
-                      <span>{settings.isOpen ? t.common.open : t.common.closed}</span>
+                      <span>{activeSettings.isOpen ? t.common.open : t.common.closed}</span>
                     </button>
                   </div>
 
@@ -1015,7 +1060,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )}
 
           {activeTab === 'orders' && (
-            <AdminOrdersTab orders={orders} settings={settings} onNotify={showToast} />
+            <AdminOrdersTab orders={orders} settings={activeSettings} onNotify={showToast} />
           )}
 
           {activeTab === 'products' && (
@@ -1044,16 +1089,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )}
 
           {activeTab === 'homepage' && (
-            <AdminHomepageTab settings={settings} products={products} onNotify={showToast} />
+            <AdminHomepageTab
+              settings={activeSettings}
+              products={products}
+              onNotify={showToast}
+            />
           )}
 
           {activeTab === 'appearance' && (
-            <AdminAppearanceTab settings={settings} onNotify={showToast} />
+            <AdminAppearanceTab settings={activeSettings} onNotify={showToast} />
           )}
 
           {activeTab === 'settings' && (
             <AdminStoreSettingsTab
-              settings={settings}
+              settings={activeSettings}
               categories={categories}
               products={products}
               orders={orders}

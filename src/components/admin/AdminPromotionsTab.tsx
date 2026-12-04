@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CalendarClock, Info, Pencil, Plus, Tag, Trash2, X } from 'lucide-react';
+import { CalendarClock, Pencil, Plus, Tag, Trash2, X } from 'lucide-react';
 import { DEMO_PROMOTIONS, GENERATED_IMAGES } from '../../constants/defaults';
 import { usePreferences } from '../../contexts/PreferencesContext';
 import { interpolate } from '../../i18n/translations';
@@ -7,9 +7,8 @@ import {
   createPromotion,
   deletePromotion,
   updatePromotion,
-} from '../../firebase/firestoreService';
-import { EXTENDED_FIRESTORE_SCHEMA_ENABLED } from '../../firebase/functionsService';
-import { deleteStorageObjectByPath } from '../../firebase/storageService';
+} from '../../services/storeService';
+import { deleteStorageObjectByPath } from '../../services/storageService';
 import type { Product, Promotion, PromotionStatus } from '../../types/market';
 import {
   getLocalizedProductName,
@@ -147,11 +146,6 @@ export const AdminPromotionsTab: React.FC<AdminPromotionsTabProps> = ({
     e.preventDefault();
     setFormError(null);
 
-    if (!EXTENDED_FIRESTORE_SCHEMA_ENABLED) {
-      setFormError(t.admin.starterTierNoticeBody);
-      return;
-    }
-
     const startIso = fromLocalDateTimeInput(form.startAt);
     const endIso = fromLocalDateTimeInput(form.endAt);
     const discountValue = Number(form.discountValue);
@@ -215,11 +209,6 @@ export const AdminPromotionsTab: React.FC<AdminPromotionsTabProps> = ({
 
   const handleDelete = async () => {
     if (!confirmDelete) return;
-    if (!EXTENDED_FIRESTORE_SCHEMA_ENABLED) {
-      onNotify('err', t.admin.starterTierNoticeBody);
-      setConfirmDelete(null);
-      return;
-    }
     setSaving(true);
     try {
       const storagePath = confirmDelete.imagePath;
@@ -253,16 +242,6 @@ export const AdminPromotionsTab: React.FC<AdminPromotionsTabProps> = ({
 
   return (
     <div className="space-y-5">
-      {!EXTENDED_FIRESTORE_SCHEMA_ENABLED && (
-        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-start gap-3">
-          <Info className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
-          <div>
-            <strong className="block font-bold mb-0.5">{t.admin.starterTierNoticeTitle}</strong>
-            <p className="leading-relaxed opacity-90">{t.admin.starterTierNoticeBody}</p>
-          </div>
-        </div>
-      )}
-
       <div className="bg-white dark:bg-[#14181E] rounded-2xl border border-[#E2E5E0] dark:border-white/10 p-4 sm:p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>

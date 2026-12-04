@@ -8,11 +8,7 @@ import {
   formatCurrency,
   formatDateTime,
 } from '../../utils/marketLogic';
-import { updateOrderStatus } from '../../firebase/firestoreService';
-import {
-  CLOUD_FUNCTIONS_ENABLED,
-  updateOrderStatusViaFunction,
-} from '../../firebase/functionsService';
+import { updateOrderStatus } from '../../services/storeService';
 
 interface AdminOrdersTabProps {
   orders: Order[];
@@ -65,15 +61,7 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
     if (updatingStatus || order.status === nextStatus) return;
     setUpdatingStatus(true);
     try {
-      if (CLOUD_FUNCTIONS_ENABLED) {
-        await updateOrderStatusViaFunction({
-          orderId: order.id,
-          nextStatus,
-          lang,
-        });
-      } else {
-        await updateOrderStatus(order, nextStatus, lang);
-      }
+      await updateOrderStatus(order.id, nextStatus, lang);
       onNotify('ok', t.admin.orders.statusSavedMsg);
     } catch {
       onNotify('err', t.admin.actionErrorGeneric);

@@ -1,15 +1,7 @@
 import type { Language } from '../i18n/translations';
 import type { CartItem, CheckoutFormInput, Order, StoreSettings } from '../types/market';
-import type {
-  SubmitOrderFunctionInput,
-  SubmitOrderFunctionResult,
-} from '../firebase/functionsService';
-import {
-  buildOrderSnapshot,
-  buildWhatsAppOrderMessage,
-  buildWhatsAppUrl,
-  generateOrderNumber,
-} from './marketLogic';
+import type { SubmitOrderInputPayload, SubmitOrderOutput } from '../services/storeService';
+import { buildWhatsAppOrderMessage, buildWhatsAppUrl } from './marketLogic';
 
 export interface CheckoutExecutionResult {
   order: Omit<Order, 'id' | 'createdAt' | 'updatedAt'>;
@@ -20,83 +12,57 @@ export interface CheckoutExecutionResult {
 }
 
 export async function executeCheckoutSubmission(params: {
-  useCloudFunctions: boolean;
-  trustedFunctionReady: boolean;
   idempotencyKey: string;
   input: CheckoutFormInput;
   normalizedPhone: string;
   items: CartItem[];
   settings: StoreSettings;
   lang: Language;
-  submitViaFunction: (payload: SubmitOrderFunctionInput) => Promise<SubmitOrderFunctionResult>;
-  createLegacyOrder: (payload: Omit<Order, 'id' | 'createdAt' | 'updatedAt'>) => Promise<string>;
+  submitOrder: (payload: SubmitOrderInputPayload) => Promise<SubmitOrderOutput>;
   notifyOrder: (payload: Record<string, unknown>) => Promise<{ sent: boolean }>;
 }): Promise<CheckoutExecutionResult> {
   const {
-    useCloudFunctions,
-    trustedFunctionReady,
     idempotencyKey,
     input,
     normalizedPhone,
     items,
     settings,
     lang,
-    submitViaFunction,
-    createLegacyOrder,
+    submitOrder,
     notifyOrder,
   } = params;
 
-  let orderSnapshot: Omit<Order, 'id' | 'createdAt' | 'updatedAt'>;
-  let serverVerified = false;
+  const result = await submitOrder({
+    idempotencyKey,
+    input,
+    normalizedPhone,
+    items: items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+    lang,
+  });
 
-  if (useCloudFunctions) {
-    if (!trustedFunctionReady) {
-      throw new Error('CLOUD_FUNCTIONS_DISABLED');
-    }
-    const result = await submitViaFunction({
-      idempotencyKey,
-      input,
-      normalizedPhone,
-      items: items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
-      lang,
-    });
-    serverVerified = true;
-    orderSnapshot = {
-      orderNumber: result.orderNumber,
-      customerName: input.customerName.trim(),
-      customerPhone: normalizedPhone,
-      deliveryArea: input.deliveryArea.trim(),
-      deliveryAddress: input.deliveryAddress.trim(),
-      landmark: input.landmark.trim(),
-      preferredDeliveryTime: input.preferredDeliveryTime.trim(),
-      notes: input.notes.trim(),
-      items: result.items,
-      subtotal: result.subtotal,
-      deliveryFee: result.deliveryFee,
-      total: result.total,
-      pricingSource: 'server',
-      paymentMethod: 'cash_on_delivery',
-      status: 'new',
-      statusHistory: [
-        {
-          status: 'new',
-          updatedAt: new Date().toISOString(),
-        },
-      ],
-    };
-  } else {
-    const orderNumber = generateOrderNumber();
-    orderSnapshot = buildOrderSnapshot({
-      orderNumber,
-      input,
-      normalizedPhone,
-      items,
-      deliveryFee: settings.deliveryFee,
-      freeDeliveryThreshold: settings.freeDeliveryThreshold,
-      lang,
-    });
-    await createLegacyOrder(orderSnapshot);
-  }
+  const orderSnapshot: Omit<Order, 'id' | 'createdAt' | 'updatedAt'> = {
+    orderNumber: result.orderNumber,
+    customerName: input.customerName.trim(),
+    customerPhone: normalizedPhone,
+    deliveryArea: input.deliveryArea.trim(),
+    deliveryAddress: input.deliveryAddress.trim(),
+    landmark: input.landmark.trim(),
+    preferredDeliveryTime: input.preferredDeliveryTime.trim(),
+    notes: input.notes.trim(),
+    items: result.items,
+    subtotal: result.subtotal,
+    deliveryFee: result.deliveryFee,
+    total: result.total,
+    pricingSource: 'server',
+    paymentMethod: 'cash_on_delivery',
+    status: 'new',
+    statusHistory: [
+      {
+        status: 'new',
+        updatedAt: new Date().toISOString(),
+      },
+    ],
+  };
 
   const activeStoreName = lang === 'en' ? settings.storeNameEn : settings.storeNameAr;
   const whatsappMessage = buildWhatsAppOrderMessage(orderSnapshot, activeStoreName, lang);
@@ -118,6 +84,6 @@ export async function executeCheckoutSubmission(params: {
     whatsappMessage,
     whatsappUrl,
     emailSent,
-    serverVerified,
+    serverVerified: true,
   };
 }

@@ -40,11 +40,11 @@ import {
   updateProduct,
   updateProductFlagsInline,
   updateProductPriceInline,
-} from '../../firebase/firestoreService';
+} from '../../services/storeService';
 import {
   deleteStorageObjectByPath,
-  uploadImageToFirebaseStorage,
-} from '../../firebase/storageService';
+  uploadImageToSupabaseStorage,
+} from '../../services/storageService';
 import { SmartImage } from '../SmartImage';
 import { ImageUploadField } from './ImageUploadField';
 
@@ -273,7 +273,7 @@ export const AdminProductsTab: React.FC<AdminProductsTabProps> = ({
     setUploadingGallery(true);
     setFormError(null);
     try {
-      const uploaded = await uploadImageToFirebaseStorage({
+      const uploaded = await uploadImageToSupabaseStorage({
         file,
         folder: 'products',
         entityId: editingProduct?.id || 'gallery',

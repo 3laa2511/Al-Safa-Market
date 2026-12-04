@@ -12,8 +12,7 @@ import type {
   Promotion,
   StoreSettings,
 } from '../../types/market';
-import { saveStoreSettings } from '../../firebase/firestoreService';
-import { auth } from '../../firebase/config';
+import { saveStoreSettings, sendAdminTestEmail } from '../../services/storeService';
 import { isPlaceholderWhatsApp } from '../../utils/marketLogic';
 import { ImageUploadField } from './ImageUploadField';
 
@@ -395,15 +394,7 @@ export const AdminStoreSettingsTab: React.FC<AdminStoreSettingsTabProps> = ({
     setTestingEmail(true);
     setTestEmailResult(null);
     try {
-      const token = await auth.currentUser?.getIdToken();
-      const res = await fetch('/api/email/test', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-      });
-      const data = (await res.json()) as { sent?: boolean };
+      const data = await sendAdminTestEmail();
       if (data.sent) {
         setTestEmailResult(t.common.saved);
         onNotify('ok', t.common.saved);

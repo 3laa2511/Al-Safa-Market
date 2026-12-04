@@ -224,13 +224,17 @@ export interface TranslationDictionary {
     title: string;
     loginSubtitle: string;
     googleSignInBtn: string;
+    emailSignInTitle: string;
+    emailLabel: string;
+    passwordLabel: string;
+    emailSignInBtn: string;
+    supabaseNotConfiguredTitle: string;
+    supabaseNotConfiguredBody: string;
     verifyingSession: string;
     unauthorizedTitle: string;
     unauthorizedBody: string;
     signOut: string;
     viewStore: string;
-    starterTierNoticeTitle: string;
-    starterTierNoticeBody: string;
     actionSavedSuccess: string;
     actionErrorGeneric: string;
     tabs: {
@@ -537,8 +541,6 @@ export interface TranslationDictionary {
       restoreBtn: string;
       revokeBtn: string;
       ownerProtectedTag: string;
-      functionsRequiredTitle: string;
-      functionsRequiredBody: string;
       roles: Record<AdminRole, string>;
     };
     activity: {
@@ -551,7 +553,6 @@ export interface TranslationDictionary {
       colAction: string;
       colTarget: string;
       colTime: string;
-      functionsRequiredHint: string;
     };
   };
 }
@@ -781,8 +782,8 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
       fileTooLarge: 'حجم الصورة يتجاوز الحد الأقصى المسموح به (5 ميجابايت).',
       uploadFailed: 'تعذر رفع الصورة. يمكنك لصق رابط صورة مباشر مؤقتًا أو المحاولة مجددًا.',
       permissionDenied:
-        'لا توجد صلاحية لرفع الملف إلى Firebase Storage (تأكد من تفعيل Storage Rules وحساب الإدارة).',
-      notConfigured: 'Firebase Storage غير مفعّل في هذا المشروع بعد. يمكنك استخدام رابط صورة مباشر.',
+        'لا توجد صلاحية لرفع الملف إلى التخزين السحابي (تأكد من تسجيل الدخول بحساب الإدارة المعتمد).',
+      notConfigured: 'خدمة التخزين (Supabase Storage) غير مفعّلة بعد. يمكنك استخدام رابط صورة مباشر.',
       uploadSuccess: 'تم رفع الصورة وضغطها بنجاح.',
       urlFallbackLabel: 'أو أدخل رابط الصورة مباشرة:',
     },
@@ -790,15 +791,19 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
       title: 'لوحة إدارة الصفا ماركت',
       loginSubtitle: 'تسجيل الدخول مخصص لصاحب المتجر وفريق الإدارة المعتمد لإدارة المنتجات والطلبات والإعدادات.',
       googleSignInBtn: 'تسجيل الدخول بحساب Google',
+      emailSignInTitle: 'أو تسجيل الدخول بالبريد وكلمة المرور',
+      emailLabel: 'البريد الإلكتروني',
+      passwordLabel: 'كلمة المرور',
+      emailSignInBtn: 'دخول بالبريد الإلكتروني',
+      supabaseNotConfiguredTitle: 'بيئة Supabase غير مربوطة بعد',
+      supabaseNotConfiguredBody:
+        'أضف متغيرات VITE_SUPABASE_URL و VITE_SUPABASE_ANON_KEY و SUPABASE_SERVICE_ROLE_KEY في ملف البيئة أو إعدادات Vercel لتفعيل تسجيل الدخول وحفظ البيانات.',
       verifyingSession: 'جاري التحقق من جلسة الإدارة...',
       unauthorizedTitle: 'غير مصرح لك بدخول لوحة الإدارة',
       unauthorizedBody:
         'الحساب المسجل حاليًا ({email}) غير مصرح له بإدارة المتجر، أو أن البريد غير موثق. يرجى تسجيل الدخول بحساب الإدارة المعتمد فقط.',
       signOut: 'تسجيل الخروج',
       viewStore: 'عرض المتجر',
-      starterTierNoticeTitle: 'وضع الحفظ المتوافق مع قواعد الإنتاج الحالية',
-      starterTierNoticeBody:
-        'مشروع Firebase يعمل حاليًا بالصلاحيات الأساسية قبل تفعيل Cloud Functions وترقية القواعد على باقة Blaze. التعديلات الأساسية (المنتجات، الأسعار، الأقسام، الطلبات، الإعدادات) تُحفظ مباشرة في Firestore بأمان.',
       actionSavedSuccess: 'تم حفظ التعديلات بنجاح',
       actionErrorGeneric: 'حدث خطأ أثناء تنفيذ العملية. يرجى التحقق والمحاولة مرة أخرى.',
       tabs: {
@@ -814,7 +819,7 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         activity: 'سجل النشاط',
       },
       overview: {
-        demoTitle: 'البيانات التجريبية في Firestore',
+        demoTitle: 'البيانات التجريبية في قاعدة البيانات',
         demoEmptyHint: 'قاعدة البيانات فارغة حاليًا. يمكنك تحميل منتجات تجريبية أو إضافة منتجاتك مباشرة.',
         demoActiveHint: 'تحتوي قاعدة البيانات على عناصر تجريبية للمعاينة ويمكنك حذفها في أي وقت.',
         demoCleanHint: 'جميع المنتجات والأقسام الحالية هي بيانات المتجر الفعلية.',
@@ -1061,7 +1066,7 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         emailTestBtn: 'إرسال بريد اختبار الآن',
         emailTestingBtn: 'جاري الإرسال...',
         emailInactiveHint:
-          'جميع الطلبات تُحفظ بأمان في Firestore وتُجهّز لواتساب فورًا. لتفعيل البريد التلقائي أضف متغيرات SMTP في الأسرار (Secrets):',
+          'جميع الطلبات تُحفظ بأمان في Supabase وتُجهّز لواتساب فورًا. لتفعيل البريد التلقائي أضف متغيرات SMTP في إعدادات البيئة:',
         backupTitle: 'تصدير نسخة احتياطية من الكتالوج والإعدادات',
         backupExportJsonBtn: 'تحميل نسخة JSON محلية',
         backupHint: 'يتم تصدير المنتجات والأقسام وإعدادات المتجر والطلبات في ملف JSON منظم للاحتفاظ بنسخة احتياطية.',
@@ -1092,9 +1097,9 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
       },
       administrators: {
         heading: 'المديرون والصلاحيات (OWNER فقط)',
-        subheading: 'دعوة مديري المتجر، تحديد الأدوار، وتقييد الصلاحيات عبر الخادم عند تفعيل Cloud Functions',
+        subheading: 'دعوة مديري المتجر، تحديد الأدوار، وتقييد الصلاحيات من الخادم عبر Supabase Auth و RBAC',
         inviteBtn: 'دعوة مدير جديد',
-        emailLabel: 'البريد الإلكتروني لـ Google *',
+        emailLabel: 'البريد الإلكتروني *',
         displayNameLabel: 'الاسم التعريفي',
         roleLabel: 'الدور الوظيفي',
         permissionsLabel: 'الصلاحيات التفصيلية',
@@ -1109,9 +1114,6 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         restoreBtn: 'استعادة',
         revokeBtn: 'سحب الصلاحية',
         ownerProtectedTag: 'المالك الأساسي (محمي)',
-        functionsRequiredTitle: 'يتطلب ترقية باقة Blaze ونشر Cloud Functions',
-        functionsRequiredBody:
-          'إدارة المديرين وتعيين Custom Claims يتم حصريًا عبر Cloud Functions على الخادم للحماية من أي تلاعب بالصلاحيات من المتصفح. بعد ترقية المشروع ونشر الحزمة في مجلد functions/ وضبط VITE_ENABLE_CLOUD_FUNCTIONS=true ستعمل الدعوات والتعديلات مباشرة.',
         roles: {
           OWNER: 'المالك الأساسي (OWNER)',
           MANAGER: 'مدير المتجر (MANAGER)',
@@ -1130,7 +1132,6 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         colAction: 'العملية',
         colTarget: 'الهدف',
         colTime: 'التوقيت',
-        functionsRequiredHint: 'يُكتب سجل النشاط تلقائيًا من الخادم عبر Cloud Functions بعد الترقية إلى باقة Blaze.',
       },
     },
   },
@@ -1358,8 +1359,8 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
       fileTooLarge: 'Image exceeds the maximum allowed size of 5 MB.',
       uploadFailed: 'Could not upload image. You can paste a direct image URL or try again.',
       permissionDenied:
-        'Permission denied uploading to Firebase Storage (ensure Storage Rules and admin permissions are active).',
-      notConfigured: 'Firebase Storage is not configured in this project yet. Use a direct image URL instead.',
+        'Permission denied uploading to storage (ensure you are signed in with an authorized admin account).',
+      notConfigured: 'Supabase Storage is not configured yet. Add your Supabase environment keys or use a direct image URL.',
       uploadSuccess: 'Image compressed and uploaded successfully.',
       urlFallbackLabel: 'Or enter direct image URL:',
     },
@@ -1367,15 +1368,19 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
       title: 'Al Safa Owner Dashboard',
       loginSubtitle: 'Restricted to the authorized store owner and invited administrators to manage products, prices, orders, and store layout.',
       googleSignInBtn: 'Sign in with Google',
+      emailSignInTitle: 'Or sign in with email & password',
+      emailLabel: 'Email Address',
+      passwordLabel: 'Password',
+      emailSignInBtn: 'Sign in with Email',
+      supabaseNotConfiguredTitle: 'Supabase Keys Not Connected Yet',
+      supabaseNotConfiguredBody:
+        'Set VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY in your environment or Vercel project settings to enable sign-in and live data.',
       verifyingSession: 'Verifying admin session...',
       unauthorizedTitle: 'Unauthorized Account',
       unauthorizedBody:
         'The signed-in account ({email}) is not authorized to manage this store, or its email is unverified. Please sign in with an authorized account.',
       signOut: 'Sign Out',
       viewStore: 'View Storefront',
-      starterTierNoticeTitle: 'Starter Tier Compatibility Mode Active',
-      starterTierNoticeBody:
-        'This Firebase project is currently preserving Starter Tier production rules before Blaze upgrade & Cloud Functions deployment. Core edits (products, prices, categories, orders, settings) save cleanly to Firestore.',
       actionSavedSuccess: 'Changes saved successfully',
       actionErrorGeneric: 'Could not complete the operation. Please check your input and retry.',
       tabs: {
@@ -1391,10 +1396,10 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         activity: 'Activity Log',
       },
       overview: {
-        demoTitle: 'Demo Catalog in Firestore',
-        demoEmptyHint: 'Firestore catalog is currently empty. You can seed demo items or add your real products.',
+        demoTitle: 'Demo Catalog in Database',
+        demoEmptyHint: 'Database catalog is currently empty. You can seed demo items or add your real products.',
         demoActiveHint: 'Database includes demo items for testing. You can remove them cleanly anytime.',
-        demoCleanHint: 'All categories and products in Firestore are your live store catalog.',
+        demoCleanHint: 'All categories and products in the database are your live store catalog.',
         seedDemoBtn: 'Load Demo Catalog',
         seedingBtn: 'Working...',
         removeDemoBtn: 'Remove Demo Data',
@@ -1638,7 +1643,7 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         emailTestBtn: 'Send Test Email',
         emailTestingBtn: 'Sending...',
         emailInactiveHint:
-          'All orders are saved safely in Firestore and prepared for WhatsApp. To enable automatic emails, configure these server Secrets:',
+          'All orders are saved safely in Supabase and prepared for WhatsApp. To enable automatic emails, configure these server environment variables:',
         backupTitle: 'Export Catalog & Settings Backup',
         backupExportJsonBtn: 'Download JSON Backup',
         backupHint: 'Downloads your current products, categories, store settings, and orders as a clean JSON snapshot.',
@@ -1669,9 +1674,9 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
       },
       administrators: {
         heading: 'Administrators & RBAC (OWNER Only)',
-        subheading: 'Invite administrators, assign roles, and enforce server-side permissions via Cloud Functions',
+        subheading: 'Invite administrators, assign roles, and enforce server-side permissions via Supabase Auth & RBAC',
         inviteBtn: 'Invite Admin',
-        emailLabel: 'Google Email *',
+        emailLabel: 'Email Address *',
         displayNameLabel: 'Display Name',
         roleLabel: 'Role',
         permissionsLabel: 'Granular Permissions',
@@ -1686,9 +1691,6 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         restoreBtn: 'Restore',
         revokeBtn: 'Revoke',
         ownerProtectedTag: 'Primary Owner (Protected)',
-        functionsRequiredTitle: 'Requires Blaze Upgrade & Cloud Functions Deployment',
-        functionsRequiredBody:
-          'Administrator invitations and Firebase Auth Custom Claims must run exclusively inside server-side Cloud Functions so roles cannot be spoofed from the browser. After upgrading to Blaze, deploying functions/, and setting VITE_ENABLE_CLOUD_FUNCTIONS=true, live invitations and role edits activate automatically.',
         roles: {
           OWNER: 'Primary Owner (OWNER)',
           MANAGER: 'Store Manager (MANAGER)',
@@ -1707,7 +1709,6 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         colAction: 'Action',
         colTarget: 'Target',
         colTime: 'Timestamp',
-        functionsRequiredHint: 'Audit log entries are written server-side by Cloud Functions once Blaze deployment is enabled.',
       },
     },
   },

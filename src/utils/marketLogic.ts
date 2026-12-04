@@ -886,13 +886,14 @@ export function resolveOrderSubmitError(err: unknown, lang: Language = 'ar'): st
       : 'إجمالي الطلب أقل من الحد الأدنى المسموح به للطلب في المتجر.';
   }
   if (
-    combined.includes('CLOUD_FUNCTIONS_DISABLED') ||
+    combined.includes('SUPABASE_NOT_CONFIGURED') ||
+    combined.includes('HTTP_503') ||
     combined.includes('NOT-FOUND') ||
     combined.includes('UNIMPLEMENTED')
   ) {
     return lang === 'en'
-      ? 'Online checkout service is temporarily unavailable. Please try again shortly.'
-      : 'خدمة إتمام الطلب الإلكتروني غير متاحة مؤقتًا. يرجى المحاولة بعد قليل.';
+      ? 'Online checkout service is temporarily unavailable. Please configure Supabase keys or try again shortly.'
+      : 'خدمة إتمام الطلب الإلكتروني غير مفعّلة حاليًا (بانتظار ربط مفاتيح Supabase). يرجى المحاولة لاحقًا.';
   }
 
   return TRANSLATIONS[lang].checkout.submitError;

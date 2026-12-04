@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   isAllowedNotifyOrigin,
-  isAuthorizedIdentityLookupUser,
   OrderNotifyRateLimiter,
   validateOrderNotifyPayload,
 } from './orderNotifyGuard';
@@ -94,37 +93,13 @@ test('isAllowedNotifyOrigin enforces configured APP_URL while allowing localhost
     isAllowedNotifyOrigin('http://localhost:3000', undefined, 'https://alsafa-market.run.app'),
     true
   );
-});
-
-test('isAuthorizedIdentityLookupUser accepts verified primary owner and verified delegated admin claims', () => {
   assert.equal(
-    isAuthorizedIdentityLookupUser({
-      email: 'Alaa.moagaza2016@gmail.com',
-      emailVerified: true,
-    }),
+    isAllowedNotifyOrigin(
+      'https://alsafa-preview-123.vercel.app',
+      undefined,
+      'https://alsafa-market.vercel.app',
+      'alsafa-preview-123.vercel.app'
+    ),
     true
-  );
-  assert.equal(
-    isAuthorizedIdentityLookupUser({
-      email: 'Alaa.moagaza2016@gmail.com',
-      emailVerified: false,
-    }),
-    false
-  );
-  assert.equal(
-    isAuthorizedIdentityLookupUser({
-      email: 'manager@example.com',
-      emailVerified: true,
-      customAttributes: JSON.stringify({ isAdmin: true, adminRole: 'MANAGER' }),
-    }),
-    true
-  );
-  assert.equal(
-    isAuthorizedIdentityLookupUser({
-      email: 'random@example.com',
-      emailVerified: true,
-      customAttributes: JSON.stringify({ isAdmin: false, adminRole: 'MANAGER' }),
-    }),
-    false
   );
 });
