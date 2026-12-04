@@ -1,7 +1,7 @@
 /**
- * Post-Blaze Firestore Security Rules Verification Suite (18 Adversarial Cases)
- * Covers the full 14-scenario Security Test Matrix plus live admin revocation,
- * own-record read vs list isolation, and percentage discount upper bounds.
+ * Post-Blaze Firestore Security Rules Verification Suite (20 Adversarial Cases)
+ * Covers the full Security Test Matrix plus live admin revocation,
+ * own-record read vs list isolation, percentage discount upper bounds, and anonymous catalog tamper denial.
  *
  * Requires Firebase Emulator Suite + Java runtime:
  *   firebase emulators:exec --only firestore "npx tsx --test firestore.rules.test.ts"
@@ -410,4 +410,14 @@ test('19. Primary owner email without storeMeta/ownerLock is denied by upgraded 
     })
     .firestore();
   await assertFails(getDocs(collection(db, 'orders')));
+});
+
+test('20. Anonymous user cannot modify product price or catalog', async () => {
+  const db = testEnv.unauthenticatedContext().firestore();
+  await assertFails(
+    updateDoc(doc(db, 'products/prod-active'), {
+      price: 0.01,
+      updatedAt: serverTimestamp(),
+    })
+  );
 });

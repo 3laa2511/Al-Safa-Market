@@ -94,41 +94,80 @@
 ---
 
 ## 6. Backup & Non-Production Restore Verification Procedure
-1. **Check Firestore Region & Provision Matching Backup Bucket**:
+1. **Pre-Flight Check, Project Number Lookup, Versioning & IAM Binding**:
+   - Note: `gcloud firestore export` does **not** have a `--dry-run` flag; always perform read-only pre-flight checks (`describe` + `get-iam-policy`) before running an export.
    ```bash
-   gcloud firestore databases describe \
-     --database="ai-studio-f1ec3136-506d-44c5-8b2e-691091ef4259" \
-     --project=euphoric-practice-x98sv \
-     --format="value(locationId)"
+   export PROJECT_ID="euphoric-practice-x98sv"
+   export DB_ID="ai-studio-f1ec3136-506d-44c5-8b2e-691091ef4259"
+   export BACKUP_BUCKET="gs://euphoric-practice-x98sv-backups"
+   export BACKUP_TS="$(date -u +%Y%m%dT%H%M%SZ)"
 
-   gcloud storage buckets describe gs://euphoric-practice-x98sv-backups || \
-     gcloud storage buckets create gs://euphoric-practice-x98sv-backups \
-       --project=euphoric-practice-x98sv \
-       --location=<EXACT_FIRESTORE_LOCATION_ID> \
+   PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
+   FIRESTORE_LOC="$(gcloud firestore databases describe \
+     --database="$DB_ID" \
+     --project="$PROJECT_ID" \
+     --format='value(locationId)')"
+
+   gcloud storage buckets describe "$BACKUP_BUCKET" || \
+     gcloud storage buckets create "$BACKUP_BUCKET" \
+       --project="$PROJECT_ID" \
+       --location="$FIRESTORE_LOC" \
        --uniform-bucket-level-access
+
+   # Enable object versioning so multiple same-day backups or overwrites remain recoverable
+   gcloud storage buckets update "$BACKUP_BUCKET" --versioning
+
+   # Grant Firestore service agent permission to write export files to backup bucket
+   gcloud storage buckets add-iam-policy-binding "$BACKUP_BUCKET" \
+     --member="serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-firestore.iam.gserviceaccount.com" \
+     --role="roles/storage.objectAdmin"
+
+   # Pre-flight verify IAM bindings & source Storage bucket CORS/IAM metadata
+   gcloud storage buckets get-iam-policy "$BACKUP_BUCKET"
+   mkdir -p -m 700 /secure-vault
+   gcloud storage buckets describe "gs://euphoric-practice-x98sv.firebasestorage.app" --format=json \
+     > "/secure-vault/storage-bucket-config-${BACKUP_TS}.json"
+   chmod 600 "/secure-vault/storage-bucket-config-${BACKUP_TS}.json"
    ```
-   - Ensure operator has `roles/datastore.importExportAdmin` + `roles/storage.admin` and the Firestore service agent (`service-<PROJECT_NUMBER>@gcp-sa-firestore.iam.gserviceaccount.com`) has `roles/storage.objectAdmin` on `gs://euphoric-practice-x98sv-backups`.
-2. **Export Named Firestore Database, Storage Bucket & Auth Users**:
+   - Operator must hold `roles/datastore.importExportAdmin` and `roles/storage.admin`.
+2. **Export Named Firestore Database, Storage Bucket & Encrypted Auth Users**:
+   - Use UTC timestamps (`$BACKUP_TS`) so multiple backups on the same UTC date never collide.
+   - **NEVER** pass `--delete-unmatched-destination-objects` to `gcloud storage rsync` on backup prefixes.
    ```bash
-   gcloud firestore export gs://euphoric-practice-x98sv-backups/firestore-pre-upgrade-$(date +%F) \
-     --database="ai-studio-f1ec3136-506d-44c5-8b2e-691091ef4259" \
-     --project=euphoric-practice-x98sv
+   # 2a. Firestore export (timestamped prefix)
+   gcloud firestore export "${BACKUP_BUCKET}/firestore-pre-upgrade-${BACKUP_TS}" \
+     --database="$DB_ID" \
+     --project="$PROJECT_ID"
+
+   # 2b. Storage rsync DRY-RUN first, then actual additive rsync
+   gcloud storage rsync -r --dry-run \
+     "gs://euphoric-practice-x98sv.firebasestorage.app" \
+     "${BACKUP_BUCKET}/storage-pre-upgrade-${BACKUP_TS}"
 
    gcloud storage rsync -r \
-     gs://euphoric-practice-x98sv.firebasestorage.app \
-     gs://euphoric-practice-x98sv-backups/storage-pre-upgrade-$(date +%F)
+     "gs://euphoric-practice-x98sv.firebasestorage.app" \
+     "${BACKUP_BUCKET}/storage-pre-upgrade-${BACKUP_TS}"
 
-   firebase auth:export /secure-vault/auth-backup-$(date +%F).json \
-     --format=json \
-     --project=euphoric-practice-x98sv
-   chmod 600 /secure-vault/auth-backup-$(date +%F).json
+   # 2c. Verify preserved Storage custom metadata (Content-Type & firebaseStorageDownloadTokens)
+   SAMPLE_BACKUP_OBJ="$(gcloud storage ls -r "${BACKUP_BUCKET}/storage-pre-upgrade-${BACKUP_TS}/**" | grep -v '/$' | head -n 1)"
+   if [ -n "$SAMPLE_BACKUP_OBJ" ]; then
+     gcloud storage objects describe "$SAMPLE_BACKUP_OBJ" --format="json(contentType,metadata)"
+   fi
+
+   # 2d. Auth export outside git repo, encrypted at rest, plaintext shredded
+   AUTH_JSON="/secure-vault/auth-backup-${BACKUP_TS}.json"
+   firebase auth:export "$AUTH_JSON" --format=json --project="$PROJECT_ID"
+   chmod 600 "$AUTH_JSON"
+   gpg --symmetric --cipher-algo AES256 --output "${AUTH_JSON}.gpg" "$AUTH_JSON"
+   chmod 600 "${AUTH_JSON}.gpg"
+   shred -u "$AUTH_JSON" 2>/dev/null || rm -f "$AUTH_JSON"
    ```
-   *(Never store Auth exports inside the repository directory.)*
+   *(Never store Auth exports inside the repository directory; alternatively encrypt `${AUTH_JSON}` via Cloud KMS `gcloud kms encrypt` before deleting plaintext.)*
 3. **Non-Production Restore Validation (Before Upgrade)**:
-   - Verify manifest integrity: `gcloud storage ls gs://euphoric-practice-x98sv-backups/firestore-pre-upgrade-$(date +%F)/` (confirm `.overall_export_metadata` and collection output folders exist).
+   - Verify manifest integrity: `gcloud storage ls "${BACKUP_BUCKET}/firestore-pre-upgrade-${BACKUP_TS}/"` (confirm `.overall_export_metadata` and collection output folders exist).
    - Restore the export into an **isolated sandbox Firebase project / temporary non-production database** (NEVER into `ai-studio-f1ec3136-506d-44c5-8b2e-691091ef4259`):
      ```bash
-     gcloud firestore import gs://euphoric-practice-x98sv-backups/firestore-pre-upgrade-$(date +%F) \
+     gcloud firestore import "${BACKUP_BUCKET}/firestore-pre-upgrade-${BACKUP_TS}" \
        --database="<SANDBOX_DATABASE_ID>" \
        --project="<SANDBOX_PROJECT_ID>"
      ```
@@ -145,10 +184,11 @@
 | **C. Firestore Rules deploy fails** | Upgraded Frontend + Functions deployed + Legacy `/firestore.rules` | Upgraded Frontend (if admin extended features are broken during delay) | Checkout (`submitOrder`) still works via Admin SDK! Either fix rules syntax/database ID and retry `firebase deploy --only firestore:rules`, or roll frontend flags back to `false` and redeploy frontend | **Low** — orders via `submitOrder` still persist; pause admin edits until rules succeed | Yes |
 | **D. Storage Rules deploy fails** | Upgraded Frontend + Functions + `firestore.rules.upgraded` | None for checkout; admin image uploads may hit old Storage rules | Keep `firestore.rules.upgraded` & frontend live; verify Storage bucket initialized in Console and retry `firebase deploy --only storage` | **None** for orders; only new admin image uploads affected | Yes |
 | **E. Frontend deploy fails** | Cloud Functions + Legacy `/firestore.rules` (if Step 8 ran before Step 9) | Keep Legacy `/firestore.rules`! Do NOT deploy `firestore.rules.upgraded` | Legacy storefront continues working on legacy rules while frontend build/hosting issue is fixed | **None** if rules were not yet switched | Yes |
-| **F. `submitOrder` fails after `firestore.rules.upgraded` is active** | `firestore.rules.upgraded` + Upgraded Frontend (`VITE_ENABLE_CLOUD_FUNCTIONS=true`) | **BOTH** Frontend (`VITE_ENABLE_CLOUD_FUNCTIONS=false`, `VITE_EXTENDED_FIRESTORE_SCHEMA=false`) **AND** `/firestore.rules` (legacy) **in reverse order** | 1) Immediately deploy Legacy `/firestore.rules` ONLY AFTER / TOGETHER WITH rolling back Frontend to `VITE_ENABLE_CLOUD_FUNCTIONS=false`? **Wait**: Restore Legacy `/firestore.rules` FIRST (allows both direct writes AND Admin SDK!), THEN roll Frontend back to legacy bundle (`VITE_ENABLE_CLOUD_FUNCTIONS=false`). Never roll Frontend to `false` while `firestore.rules.upgraded` (`allow create: if false`) is active! | **High during failure** (blocked checkout until rollback completes); existing orders in Firestore remain intact | Yes (urgent paired rollback) |
+| **F. `submitOrder` fails after `firestore.rules.upgraded` is active** | `firestore.rules.upgraded` + Upgraded Frontend (`VITE_ENABLE_CLOUD_FUNCTIONS=true`) | **BOTH** Frontend (`VITE_ENABLE_CLOUD_FUNCTIONS=false`, `VITE_EXTENDED_FIRESTORE_SCHEMA=false`) **AND** `/firestore.rules` (legacy) **in reverse order** | Restore Legacy `/firestore.rules` FIRST (allows both direct writes AND Admin SDK!), THEN roll Frontend back to legacy bundle (`VITE_ENABLE_CLOUD_FUNCTIONS=false`). Never roll Frontend to `false` while `firestore.rules.upgraded` (`allow create: if false`) is active! | **High during failure** (blocked checkout until rollback completes); existing orders in Firestore remain intact | Yes (urgent paired rollback) |
 | **G. Admin revocation behaves incorrectly** | Full upgraded stack | Individual `adminUsers/{uid}` / claims via `revokeAdminAccess` or Admin SDK | Run `revokeAdminAccess`, verify `/adminUsers/{uid}.status == 'revoked'`, clear claims + `revokeRefreshTokens(uid)`. Remember Storage rules honor existing ID tokens up to 60 min; revoke/disable Auth user in Firebase Auth Console for immediate session kill | **Low** — Firestore & `updateOrderStatus` block immediately; Auth disable stops re-auth | Yes (admin console / `revokeAdminAccess`) |
 
 ---
 
-## 8. Data Invariants & Adversarial Rules Suite (`/firestore.rules.test.ts`)
-- 19 adversarial test cases in `/firestore.rules.test.ts` cover default deny, email verification, direct order lock, RBAC permission boundaries, revoked admin immediate denial, `storeMeta/ownerLock` UID pinning, missing `ownerLock` denial, and promotion discount `<= 95%` caps.
+## 8. Data Invariants & Adversarial Rules Suites (`/firestore.rules.test.ts` & `/storage.rules.test.ts`)
+- 20 adversarial test cases in `/firestore.rules.test.ts` cover default deny, email verification, direct order lock, RBAC permission boundaries, revoked admin immediate denial, `storeMeta/ownerLock` UID pinning, missing `ownerLock` denial, promotion discount `<= 95%` caps, and anonymous catalog tamper denial.
+- 6 adversarial test cases in `/storage.rules.test.ts` cover anonymous/non-admin Storage denial, `CATALOG_EDITOR` cross-folder denial (`/store/logo`, `/promotions`), MIME rejection (`image/svg+xml`, `application/javascript`), `> 5 MB` upload rejection, and `allow create`-only overwrite protection.

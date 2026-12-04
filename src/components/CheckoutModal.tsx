@@ -12,18 +12,15 @@ import { usePreferences } from '../contexts/PreferencesContext';
 import { interpolate } from '../i18n/translations';
 import type { CartItem, CheckoutFormInput, Order, StoreSettings } from '../types/market';
 import {
-  buildOrderSnapshot,
-  buildWhatsAppOrderMessage,
-  buildWhatsAppUrl,
   calculateCartTotals,
   formatCurrency,
-  generateOrderNumber,
   getEffectivePrice,
   getLocalizedCartItemName,
   isPlaceholderWhatsApp,
   resolveOrderSubmitError,
   validateCheckoutInput,
 } from '../utils/marketLogic';
+import { executeCheckoutSubmission } from '../utils/checkoutFlow';
 import { createPublicOrder } from '../firebase/firestoreService';
 import {
   CLOUD_FUNCTIONS_ENABLED,
@@ -134,94 +131,38 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     const stableIdempotencyKey = idempotencyStateRef.current.key;
 
     try {
-      let orderSnapshot: Omit<Order, 'id' | 'createdAt' | 'updatedAt'>;
-      let serverVerified = false;
-
-      if (CLOUD_FUNCTIONS_ENABLED) {
-        if (!TRUSTED_ORDER_FUNCTION_READY) {
-          throw new Error('CLOUD_FUNCTIONS_DISABLED');
-        }
-        const result = await submitOrderViaFunction({
-          idempotencyKey: stableIdempotencyKey,
-          input: candidateInput,
-          normalizedPhone: validation.normalizedPhone,
-          items: items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
-          lang,
-        });
-        serverVerified = true;
-        orderSnapshot = {
-          orderNumber: result.orderNumber,
-          customerName: candidateInput.customerName.trim(),
-          customerPhone: validation.normalizedPhone,
-          deliveryArea: candidateInput.deliveryArea.trim(),
-          deliveryAddress: candidateInput.deliveryAddress.trim(),
-          landmark: candidateInput.landmark.trim(),
-          preferredDeliveryTime: candidateInput.preferredDeliveryTime.trim(),
-          notes: candidateInput.notes.trim(),
-          items: result.items,
-          subtotal: result.subtotal,
-          deliveryFee: result.deliveryFee,
-          total: result.total,
-          pricingSource: 'server',
-          paymentMethod: 'cash_on_delivery',
-          status: 'new',
-          statusHistory: [
-            {
-              status: 'new',
-              updatedAt: new Date().toISOString(),
-            },
-          ],
-        };
-      } else {
-        const orderNumber = generateOrderNumber();
-        orderSnapshot = buildOrderSnapshot({
-          orderNumber,
-          input: candidateInput,
-          normalizedPhone: validation.normalizedPhone,
-          items,
-          deliveryFee: settings.deliveryFee,
-          freeDeliveryThreshold: settings.freeDeliveryThreshold,
-          lang,
-        });
-        await createPublicOrder(orderSnapshot);
-      }
-
-      const whatsappMessage = buildWhatsAppOrderMessage(orderSnapshot, activeStoreName, lang);
-      const whatsappUrl = buildWhatsAppUrl(settings.whatsappNumber, whatsappMessage);
-
-      let emailSent: boolean | null = null;
-      try {
-        const notifyRes = await fetch('/api/orders/notify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ...orderSnapshot,
-            storeNameAr: settings.storeNameAr,
-          }),
-        });
-        if (notifyRes.ok) {
+      const completedResult = await executeCheckoutSubmission({
+        useCloudFunctions: CLOUD_FUNCTIONS_ENABLED,
+        trustedFunctionReady: TRUSTED_ORDER_FUNCTION_READY,
+        idempotencyKey: stableIdempotencyKey,
+        input: candidateInput,
+        normalizedPhone: validation.normalizedPhone,
+        items,
+        settings,
+        lang,
+        submitViaFunction: submitOrderViaFunction,
+        createLegacyOrder: createPublicOrder,
+        notifyOrder: async (payload) => {
+          const notifyRes = await fetch('/api/orders/notify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          if (!notifyRes.ok) {
+            return { sent: false };
+          }
           const notifyData = (await notifyRes.json()) as { sent?: boolean };
-          emailSent = Boolean(notifyData.sent);
-        } else {
-          emailSent = false;
-        }
-      } catch {
-        emailSent = false;
-      }
+          return { sent: Boolean(notifyData.sent) };
+        },
+      });
 
       idempotencyStateRef.current = null;
-      setCompleted({
-        order: orderSnapshot,
-        whatsappMessage,
-        whatsappUrl,
-        emailSent,
-        serverVerified,
-      });
+      setCompleted(completedResult);
       onOrderSuccessClearCart();
 
-      if (whatsappUrl) {
+      if (completedResult.whatsappUrl) {
         const link = document.createElement('a');
-        link.href = whatsappUrl;
+        link.href = completedResult.whatsappUrl;
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
         document.body.appendChild(link);

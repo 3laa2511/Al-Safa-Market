@@ -13,7 +13,7 @@ import {
 import { isLockedPrimaryOwner, PRIMARY_OWNER_EMAIL } from './rbac';
 import { isValidDocId } from './rbacLogic';
 
-interface SubmitOrderInputPayload {
+export interface SubmitOrderInputPayload {
   idempotencyKey: string;
   input: {
     customerName: string;
@@ -29,195 +29,199 @@ interface SubmitOrderInputPayload {
   lang: 'ar' | 'en';
 }
 
+export async function executeSubmitOrder(
+  db: Firestore,
+  payload: SubmitOrderInputPayload
+) {
+  if (!payload || typeof payload.idempotencyKey !== 'string') {
+    throw new HttpsError('invalid-argument', 'Valid idempotencyKey required.');
+  }
+
+  const idempotencyKey = payload.idempotencyKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (idempotencyKey.length < 8) {
+    throw new HttpsError('invalid-argument', 'Valid idempotencyKey required.');
+  }
+
+  const phone = (payload.normalizedPhone || '').trim();
+  if (!isValidEgyptianMobile(phone)) {
+    throw new HttpsError('invalid-argument', 'Valid Egyptian mobile number required.');
+  }
+
+  const customerName =
+    typeof payload.input?.customerName === 'string'
+      ? payload.input.customerName.trim().slice(0, 120)
+      : '';
+  const deliveryArea =
+    typeof payload.input?.deliveryArea === 'string'
+      ? payload.input.deliveryArea.trim().slice(0, 120)
+      : '';
+  const deliveryAddress =
+    typeof payload.input?.deliveryAddress === 'string'
+      ? payload.input.deliveryAddress.trim().slice(0, 400)
+      : '';
+  if (customerName.length < 2 || !deliveryArea || deliveryAddress.length < 5) {
+    throw new HttpsError('invalid-argument', 'Incomplete delivery address details.');
+  }
+
+  if (!Array.isArray(payload.items) || payload.items.length === 0 || payload.items.length > 50) {
+    throw new HttpsError('invalid-argument', 'Valid items list required.');
+  }
+  for (const item of payload.items) {
+    if (!item || !isValidDocId(item.productId)) {
+      throw new HttpsError('invalid-argument', 'Invalid productId in cart.');
+    }
+  }
+
+  const lang: 'ar' | 'en' = payload.lang === 'en' ? 'en' : 'ar';
+
+  try {
+    const result = await db.runTransaction(async (tx) => {
+      const idemRef = db.collection('orderIdempotency').doc(idempotencyKey);
+      const idemSnap = await tx.get(idemRef);
+      if (idemSnap.exists) {
+        const existingOrderId = idemSnap.data()?.orderId;
+        if (isValidDocId(existingOrderId)) {
+          const existingOrderSnap = await tx.get(db.collection('orders').doc(existingOrderId));
+          if (existingOrderSnap.exists) {
+            const d = existingOrderSnap.data()!;
+            return {
+              orderId: existingOrderSnap.id,
+              orderNumber: d.orderNumber,
+              subtotal: d.subtotal,
+              deliveryFee: d.deliveryFee,
+              total: d.total,
+              items: d.items,
+            };
+          }
+        }
+      }
+
+      const settingsSnap = await tx.get(db.collection('storeSettings').doc('main'));
+      const settingsData = (settingsSnap.data() || {
+        isOpen: true,
+        onlineOrderingEnabled: true,
+        deliveryFee: 20,
+        freeDeliveryThreshold: 350,
+        minimumOrder: 50,
+      }) as OrderPricingSettings;
+
+      const promosSnap = await tx.get(
+        db.collection('promotions').where('isActive', '==', true)
+      );
+      const promotions: PromotionRecord[] = promosSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<PromotionRecord, 'id'>),
+      }));
+
+      const uniqueProductIds = Array.from(
+        new Set(payload.items.map((i) => i.productId).filter(isValidDocId))
+      ).slice(0, 50);
+
+      const catalogMap = new Map<string, CatalogProductRecord>();
+      const productRefs = uniqueProductIds.map((id) => db.collection('products').doc(id));
+      const productSnaps = productRefs.length > 0 ? await tx.getAll(...productRefs) : [];
+      for (const snap of productSnaps) {
+        if (snap.exists) {
+          catalogMap.set(snap.id, {
+            id: snap.id,
+            ...(snap.data() as Omit<CatalogProductRecord, 'id'>),
+          });
+        }
+      }
+
+      const computed = computeServerOrderPricing({
+        requestedItems: payload.items,
+        catalogMap,
+        promotions,
+        settings: settingsData,
+        lang,
+      });
+
+      for (const line of computed.items) {
+        const prod = catalogMap.get(line.productId);
+        if (prod?.trackStock && typeof prod.stockQuantity === 'number') {
+          const nextStock = Math.max(0, prod.stockQuantity - line.quantity);
+          tx.update(db.collection('products').doc(line.productId), {
+            stockQuantity: nextStock,
+            isAvailable: nextStock > 0,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+      }
+
+      const orderNumber = generateServerOrderNumber();
+      const orderRef = db.collection('orders').doc();
+      const nowIso = new Date().toISOString();
+
+      tx.set(orderRef, {
+        orderNumber,
+        customerName,
+        customerPhone: phone,
+        deliveryArea,
+        deliveryAddress,
+        landmark:
+          typeof payload.input?.landmark === 'string'
+            ? payload.input.landmark.trim().slice(0, 200)
+            : '',
+        preferredDeliveryTime:
+          typeof payload.input?.preferredDeliveryTime === 'string'
+            ? payload.input.preferredDeliveryTime.trim().slice(0, 120)
+            : '',
+        notes:
+          typeof payload.input?.notes === 'string'
+            ? payload.input.notes.trim().slice(0, 500)
+            : '',
+        items: computed.items,
+        subtotal: computed.subtotal,
+        deliveryFee: computed.deliveryFee,
+        total: computed.total,
+        pricingSource: 'server',
+        idempotencyKey,
+        paymentMethod: 'cash_on_delivery',
+        status: 'new',
+        statusHistory: [
+          {
+            status: 'new',
+            updatedAt: nowIso,
+            note:
+              lang === 'en'
+                ? 'Order verified and created by server'
+                : 'تم التحقق من الأسعار وتسجيل الطلب من الخادم',
+          },
+        ],
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+
+      tx.set(idemRef, {
+        orderId: orderRef.id,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+
+      return {
+        orderId: orderRef.id,
+        orderNumber,
+        subtotal: computed.subtotal,
+        deliveryFee: computed.deliveryFee,
+        total: computed.total,
+        items: computed.items,
+      };
+    });
+
+    return result;
+  } catch (err) {
+    if (err instanceof HttpsError) throw err;
+    if (err instanceof PricingValidationError) {
+      throw new HttpsError(err.category, err.code);
+    }
+    throw err;
+  }
+}
+
 export function createOrderHandlers(db: Firestore) {
   const submitOrder = onCall<SubmitOrderInputPayload>(
     { enforceAppCheck: false },
-    async (request) => {
-      const payload = request.data;
-      if (!payload || typeof payload.idempotencyKey !== 'string') {
-        throw new HttpsError('invalid-argument', 'Valid idempotencyKey required.');
-      }
-
-      const idempotencyKey = payload.idempotencyKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
-      if (idempotencyKey.length < 8) {
-        throw new HttpsError('invalid-argument', 'Valid idempotencyKey required.');
-      }
-
-      const phone = (payload.normalizedPhone || '').trim();
-      if (!isValidEgyptianMobile(phone)) {
-        throw new HttpsError('invalid-argument', 'Valid Egyptian mobile number required.');
-      }
-
-      const customerName =
-        typeof payload.input?.customerName === 'string'
-          ? payload.input.customerName.trim().slice(0, 120)
-          : '';
-      const deliveryArea =
-        typeof payload.input?.deliveryArea === 'string'
-          ? payload.input.deliveryArea.trim().slice(0, 120)
-          : '';
-      const deliveryAddress =
-        typeof payload.input?.deliveryAddress === 'string'
-          ? payload.input.deliveryAddress.trim().slice(0, 400)
-          : '';
-      if (customerName.length < 2 || !deliveryArea || deliveryAddress.length < 5) {
-        throw new HttpsError('invalid-argument', 'Incomplete delivery address details.');
-      }
-
-      if (!Array.isArray(payload.items) || payload.items.length === 0 || payload.items.length > 50) {
-        throw new HttpsError('invalid-argument', 'Valid items list required.');
-      }
-      for (const item of payload.items) {
-        if (!item || !isValidDocId(item.productId)) {
-          throw new HttpsError('invalid-argument', 'Invalid productId in cart.');
-        }
-      }
-
-      const lang: 'ar' | 'en' = payload.lang === 'en' ? 'en' : 'ar';
-
-      try {
-        const result = await db.runTransaction(async (tx) => {
-          const idemRef = db.collection('orderIdempotency').doc(idempotencyKey);
-          const idemSnap = await tx.get(idemRef);
-          if (idemSnap.exists) {
-            const existingOrderId = idemSnap.data()?.orderId;
-            if (isValidDocId(existingOrderId)) {
-              const existingOrderSnap = await tx.get(db.collection('orders').doc(existingOrderId));
-              if (existingOrderSnap.exists) {
-                const d = existingOrderSnap.data()!;
-                return {
-                  orderId: existingOrderSnap.id,
-                  orderNumber: d.orderNumber,
-                  subtotal: d.subtotal,
-                  deliveryFee: d.deliveryFee,
-                  total: d.total,
-                  items: d.items,
-                };
-              }
-            }
-          }
-
-          const settingsSnap = await tx.get(db.collection('storeSettings').doc('main'));
-          const settingsData = (settingsSnap.data() || {
-            isOpen: true,
-            onlineOrderingEnabled: true,
-            deliveryFee: 20,
-            freeDeliveryThreshold: 350,
-            minimumOrder: 50,
-          }) as OrderPricingSettings;
-
-          const promosSnap = await tx.get(
-            db.collection('promotions').where('isActive', '==', true)
-          );
-          const promotions: PromotionRecord[] = promosSnap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<PromotionRecord, 'id'>),
-          }));
-
-          const uniqueProductIds = Array.from(
-            new Set(payload.items.map((i) => i.productId).filter(isValidDocId))
-          ).slice(0, 50);
-
-          const catalogMap = new Map<string, CatalogProductRecord>();
-          const productRefs = uniqueProductIds.map((id) => db.collection('products').doc(id));
-          const productSnaps = productRefs.length > 0 ? await tx.getAll(...productRefs) : [];
-          for (const snap of productSnaps) {
-            if (snap.exists) {
-              catalogMap.set(snap.id, {
-                id: snap.id,
-                ...(snap.data() as Omit<CatalogProductRecord, 'id'>),
-              });
-            }
-          }
-
-          const computed = computeServerOrderPricing({
-            requestedItems: payload.items,
-            catalogMap,
-            promotions,
-            settings: settingsData,
-            lang,
-          });
-
-          for (const line of computed.items) {
-            const prod = catalogMap.get(line.productId);
-            if (prod?.trackStock && typeof prod.stockQuantity === 'number') {
-              const nextStock = Math.max(0, prod.stockQuantity - line.quantity);
-              tx.update(db.collection('products').doc(line.productId), {
-                stockQuantity: nextStock,
-                isAvailable: nextStock > 0,
-                updatedAt: FieldValue.serverTimestamp(),
-              });
-            }
-          }
-
-          const orderNumber = generateServerOrderNumber();
-          const orderRef = db.collection('orders').doc();
-          const nowIso = new Date().toISOString();
-
-          tx.set(orderRef, {
-            orderNumber,
-            customerName,
-            customerPhone: phone,
-            deliveryArea,
-            deliveryAddress,
-            landmark:
-              typeof payload.input?.landmark === 'string'
-                ? payload.input.landmark.trim().slice(0, 200)
-                : '',
-            preferredDeliveryTime:
-              typeof payload.input?.preferredDeliveryTime === 'string'
-                ? payload.input.preferredDeliveryTime.trim().slice(0, 120)
-                : '',
-            notes:
-              typeof payload.input?.notes === 'string'
-                ? payload.input.notes.trim().slice(0, 500)
-                : '',
-            items: computed.items,
-            subtotal: computed.subtotal,
-            deliveryFee: computed.deliveryFee,
-            total: computed.total,
-            pricingSource: 'server',
-            idempotencyKey,
-            paymentMethod: 'cash_on_delivery',
-            status: 'new',
-            statusHistory: [
-              {
-                status: 'new',
-                updatedAt: nowIso,
-                note:
-                  lang === 'en'
-                    ? 'Order verified and created by server'
-                    : 'تم التحقق من الأسعار وتسجيل الطلب من الخادم',
-              },
-            ],
-            createdAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-
-          tx.set(idemRef, {
-            orderId: orderRef.id,
-            createdAt: FieldValue.serverTimestamp(),
-          });
-
-          return {
-            orderId: orderRef.id,
-            orderNumber,
-            subtotal: computed.subtotal,
-            deliveryFee: computed.deliveryFee,
-            total: computed.total,
-            items: computed.items,
-          };
-        });
-
-        return result;
-      } catch (err) {
-        if (err instanceof HttpsError) throw err;
-        if (err instanceof PricingValidationError) {
-          throw new HttpsError(err.category, err.code);
-        }
-        throw err;
-      }
-    }
+    async (request) => executeSubmitOrder(db, request.data)
   );
 
   const updateOrderStatus = onCall<{

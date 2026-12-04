@@ -5,7 +5,7 @@
     "build": "tsc",
     "serve": "npm run build && firebase emulators:start --only functions",
     "shell": "npm run build && firebase functions:shell",
-    "test": "tsx --test src/pricing.test.ts"
+    "test": "tsx --test src/pricing.test.ts src/rbacLogic.test.ts src/checkout.e2e.test.ts"
   },
   "engines": {
     "node": "20"

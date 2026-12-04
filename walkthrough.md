@@ -129,3 +129,23 @@ Added `isAllowedNotifyOrigin`, `validateOrderNotifyPayload` (strict regex + fini
 
 #### Conclusion
 **Fix Verified** - Path-like document IDs and punctuation-only idempotency keys cannot reach `db.collection(...).doc(...)`.
+
+---
+
+## Pre-Deployment Test Gate Status
+
+### Local Preparation Completed
+- **Cloud Functions (`functions/`)**: Installed dependencies (`firebase-admin@12.7.0`, `firebase-functions@5.1.1`, `tsx@4.23.15`, `typescript@5.9.3`), generated `functions/package-lock.json`, extracted testable `executeSubmitOrder` in `functions/src/orders.ts`, and expanded `functions/package.json` `"test"` script to include `pricing.test.ts`, `rbacLogic.test.ts`, and `checkout.e2e.test.ts`.
+- **Firebase Emulator Config (`firebase.json`)**: Added explicit local `emulators` block (`auth: 9099`, `firestore: 8080`, `functions: 5001`, `storage: 9199`, `ui.enabled: false`, `singleProjectMode: true`).
+- **Firestore & Storage Rules Test Suites**:
+  - `firestore.rules.test.ts` expanded to 20 adversarial cases (including Test 20: anonymous catalog/price modification denial).
+  - `storage.rules.test.ts` created with 6 adversarial Storage cases covering anonymous/non-admin denial, `CATALOG_EDITOR` cross-folder isolation, SVG/JS MIME rejection, `> 5 MB` upload rejection, and `allow create`-only immutability.
+- **Isolated End-to-End Checkout Tests**:
+  - `functions/src/checkout.e2e.test.ts`: Tests `executeSubmitOrder` against an isolated transactional `InMemoryFirestoreHarness` (integer-piaster pricing, promo/sale discounts, free-delivery threshold, atomic stock decrement, idempotency replay protection, `OUT_OF_STOCK` / `STORE_CLOSED` / malformed `idempotencyKey` rejection).
+  - `src/utils/checkoutFlow.ts` & `src/utils/checkoutFlow.test.ts`: Extracted submission orchestration from `src/components/CheckoutModal.tsx`, fixed `resolveOrderSubmitError` in `src/utils/marketLogic.ts` so server codes (`INSUFFICIENT_STOCK:*`, `PRODUCT_UNAVAILABLE:*`, `BELOW_MINIMUM_ORDER`, `INVALID_CART_SIZE`) map to localized customer error messages instead of falling back to a generic network error, and verified both Cloud Function (`submitOrder`) and legacy (`VITE_ENABLE_CLOUD_FUNCTIONS="false"`) flows.
+- **Backup Hardening (`security_spec.md` Section 6)**: Replaced date-only prefixes with UTC timestamps (`$(date -u +%Y%m%dT%H%M%SZ)`), enabled `--versioning`, documented `gcloud storage rsync -r --dry-run` (forbidding `--delete-unmatched-destination-objects`), added explicit `PROJECT_NUMBER` Firestore service agent IAM binding, bucket CORS/IAM backup, `firebaseStorageDownloadTokens` metadata verification, and GPG/KMS encrypted Auth export.
+
+### Container Blockers & Live Project Status
+- **Firebase Emulator Suite**: **BLOCKED** in this container (`java: not found`, and `@firebase/rules-unit-testing` is not installed in root `devDependencies`). `firestore.rules.test.ts` and `storage.rules.test.ts` must be executed in CI or a local workstation with Java 17+ and Firebase CLI before any production deployment.
+- **Production Environment**: Untouched (`/firestore.rules` unmodified; `VITE_ENABLE_CLOUD_FUNCTIONS="false"`, `VITE_EXTENDED_FIRESTORE_SCHEMA="false"`; no rules, functions, billing, or Auth mutations performed).
+

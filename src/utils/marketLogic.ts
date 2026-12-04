@@ -867,20 +867,20 @@ export function resolveOrderSubmitError(err: unknown, lang: Language = 'ar'): st
   if (combined.includes('STORE_CLOSED')) {
     return TRANSLATIONS[lang].checkout.validation.storeClosed;
   }
-  if (combined.includes('NO_VALID_ITEMS')) {
+  if (combined.includes('NO_VALID_ITEMS') || combined.includes('INVALID_CART_SIZE')) {
     return TRANSLATIONS[lang].checkout.validation.emptyCart;
   }
-  if (combined.includes('OUT_OF_STOCK')) {
+  if (combined.includes('INSUFFICIENT_STOCK') || combined.includes('OUT_OF_STOCK')) {
     return lang === 'en'
       ? 'One or more items in your cart exceed available stock. Please update your cart.'
       : 'الكمية المطلوبة من أحد المنتجات غير متوفرة بالمخزون حاليًا. يرجى تعديل السلة.';
   }
-  if (combined.includes('PRODUCT_NOT_AVAILABLE')) {
+  if (combined.includes('PRODUCT_UNAVAILABLE') || combined.includes('PRODUCT_NOT_AVAILABLE')) {
     return lang === 'en'
       ? 'One or more selected products are currently unavailable. Please review your cart.'
       : 'أحد المنتجات المختارة غير متاح حاليًا. يرجى مراجعة السلة.';
   }
-  if (combined.includes('MINIMUM_ORDER_NOT_MET')) {
+  if (combined.includes('BELOW_MINIMUM_ORDER') || combined.includes('MINIMUM_ORDER_NOT_MET')) {
     return lang === 'en'
       ? 'Your order total is below the store minimum order amount.'
       : 'إجمالي الطلب أقل من الحد الأدنى المسموح به للطلب في المتجر.';
