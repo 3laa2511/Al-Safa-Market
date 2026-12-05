@@ -9,6 +9,7 @@ import {
 } from './handlers/orderSubmitHandler';
 import type {
   CatalogProductRecord,
+  CouponRecord,
   OrderPricingSettings,
   PromotionRecord,
 } from './pricing';
@@ -17,9 +18,11 @@ function makeInMemoryRepo(overrides?: {
   settings?: Partial<OrderPricingSettings>;
   products?: CatalogProductRecord[];
   promotions?: PromotionRecord[];
+  coupons?: CouponRecord[];
 }): OrderSubmissionRepo & {
   ordersByIdem: Map<string, SubmitOrderOutput>;
   stockById: Map<string, number>;
+  couponUsedById: Map<string, number>;
 } {
   const settings: OrderPricingSettings = {
     isOpen: true,
@@ -83,15 +86,51 @@ function makeInMemoryRepo(overrides?: {
     },
   ];
 
+  const couponsByCode = new Map<string, CouponRecord>();
+  const couponUsedById = new Map<string, number>();
+  const defaultCoupons: CouponRecord[] = overrides?.coupons || [
+    {
+      id: 'coupon-safa10',
+      code: 'SAFA10',
+      discountType: 'percentage',
+      discountValue: 10,
+      minOrderAmount: 100,
+      maxDiscountAmount: 50,
+      maxUses: 2,
+      usedCount: 0,
+      startAt: '2025-01-01T00:00:00.000Z',
+      endAt: '2030-12-31T23:59:59.000Z',
+      isActive: true,
+    },
+    {
+      id: 'coupon-expired',
+      code: 'EXPIRED5',
+      discountType: 'fixed',
+      discountValue: 20,
+      minOrderAmount: 0,
+      maxDiscountAmount: null,
+      maxUses: null,
+      usedCount: 0,
+      startAt: '2020-01-01T00:00:00.000Z',
+      endAt: '2021-01-01T00:00:00.000Z',
+      isActive: true,
+    },
+  ];
+  for (const cp of defaultCoupons) {
+    couponsByCode.set(cp.code.toUpperCase(), { ...cp });
+    couponUsedById.set(cp.id, cp.usedCount);
+  }
+
   const ordersByIdem = new Map<string, SubmitOrderOutput>();
 
   return {
     ordersByIdem,
     stockById,
+    couponUsedById,
     async findExistingByIdempotencyKey(key: string) {
       return ordersByIdem.get(key) ?? null;
     },
-    async loadPricingContext(productIds: string[]) {
+    async loadPricingContext(productIds: string[], normalizedCouponCode?: string) {
       const subset = new Map<string, CatalogProductRecord>();
       for (const id of productIds) {
         const rec = catalog.get(id);
@@ -102,7 +141,15 @@ function makeInMemoryRepo(overrides?: {
           });
         }
       }
-      return { settings, promotions, catalogMap: subset };
+      const couponRec = normalizedCouponCode ? couponsByCode.get(normalizedCouponCode) : undefined;
+      return {
+        settings,
+        promotions,
+        catalogMap: subset,
+        coupon: couponRec
+          ? { ...couponRec, usedCount: couponUsedById.get(couponRec.id) ?? couponRec.usedCount }
+          : null,
+      };
     },
     async commitOrderAtomic(params) {
       for (const item of params.items) {
@@ -114,9 +161,16 @@ function makeInMemoryRepo(overrides?: {
           stockById.set(item.productId, current - item.quantity);
         }
       }
+      if (params.couponId) {
+        const currentUsed = couponUsedById.get(params.couponId) ?? 0;
+        couponUsedById.set(params.couponId, currentUsed + 1);
+      }
       const output: SubmitOrderOutput = {
         orderId: params.orderId,
         orderNumber: params.orderNumber,
+        originalSubtotal: params.originalSubtotal,
+        couponCode: params.couponCode,
+        couponDiscount: params.couponDiscount,
         subtotal: params.subtotal,
         deliveryFee: params.deliveryFee,
         total: params.total,
@@ -158,6 +212,7 @@ test('executeOrderSubmit calculates server promos/totals, decrements stock, and 
   assert.equal(first.subtotal, 210);
   assert.equal(first.deliveryFee, 20);
   assert.equal(first.total, 230);
+  assert.equal(first.couponDiscount, 0);
   assert.match(first.orderNumber, /^SF-\d{6}-\d{4}$/);
   assert.equal(repo.stockById.get('prod-1'), 8);
 
@@ -166,6 +221,50 @@ test('executeOrderSubmit calculates server promos/totals, decrements stock, and 
   assert.equal(replay.orderId, first.orderId);
   assert.equal(replay.orderNumber, first.orderNumber);
   assert.equal(repo.stockById.get('prod-1'), 8);
+});
+
+test('executeOrderSubmit applies server coupon discount, increments usage count, and rejects exhausted/expired coupons', async () => {
+  const repo = makeInMemoryRepo();
+
+  // Order 1 with SAFA10: subtotal = 210, 10% = 21 coupon discount, delivery = 20, total = 209
+  const ord1 = await executeOrderSubmit(
+    repo,
+    makePayload({ idempotencyKey: 'idem-coupon-order-1', couponCode: 'safa10' })
+  );
+  assert.equal(ord1.originalSubtotal, 210);
+  assert.equal(ord1.couponCode, 'SAFA10');
+  assert.equal(ord1.couponDiscount, 21);
+  assert.equal(ord1.deliveryFee, 20);
+  assert.equal(ord1.total, 209);
+  assert.equal(repo.couponUsedById.get('coupon-safa10'), 1);
+
+  // Order 2 hits maxUses = 2
+  const ord2 = await executeOrderSubmit(
+    repo,
+    makePayload({ idempotencyKey: 'idem-coupon-order-2', couponCode: 'SAFA10' })
+  );
+  assert.equal(ord2.couponDiscount, 21);
+  assert.equal(repo.couponUsedById.get('coupon-safa10'), 2);
+
+  // Order 3 rejected due to usage limit
+  await assert.rejects(
+    () =>
+      executeOrderSubmit(
+        repo,
+        makePayload({ idempotencyKey: 'idem-coupon-order-3', couponCode: 'SAFA10' })
+      ),
+    (err: unknown) => err instanceof ApiError && err.statusCode === 409 && err.code === 'COUPON_USAGE_LIMIT'
+  );
+
+  // Expired coupon rejected
+  await assert.rejects(
+    () =>
+      executeOrderSubmit(
+        repo,
+        makePayload({ idempotencyKey: 'idem-coupon-expired', couponCode: 'EXPIRED5' })
+      ),
+    (err: unknown) => err instanceof ApiError && err.statusCode === 409 && err.code === 'COUPON_EXPIRED'
+  );
 });
 
 test('executeOrderSubmit rejects out-of-stock, closed store, and bad idempotency key cleanly', async () => {

@@ -23,6 +23,7 @@ import {
   ShieldCheck,
   ShoppingBag,
   Sparkles,
+  Ticket,
   Trash2,
   X,
 } from 'lucide-react';
@@ -34,6 +35,7 @@ import type {
   AdminUserRecord,
   AuditLogEntry,
   Category,
+  Coupon,
   EmailServiceStatus,
   Order,
   Product,
@@ -60,6 +62,7 @@ import { AdminOrdersTab } from './AdminOrdersTab';
 import { AdminProductsTab } from './AdminProductsTab';
 import { AdminCategoriesTab } from './AdminCategoriesTab';
 import { AdminPromotionsTab } from './AdminPromotionsTab';
+import { AdminCouponsTab } from './AdminCouponsTab';
 import { AdminHomepageTab } from './AdminHomepageTab';
 import { AdminAppearanceTab, AdminStoreSettingsTab } from './AdminSettingsTabs';
 import { AdminTeamTab } from './AdminTeamTab';
@@ -70,6 +73,7 @@ export type AdminTab =
   | 'products'
   | 'categories'
   | 'promotions'
+  | 'coupons'
   | 'orders'
   | 'homepage'
   | 'appearance'
@@ -129,6 +133,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [promotions, setPromotions] = useState<Promotion[]>([]);
+  const [coupons, setCoupons] = useState<Coupon[]>([]);
   const [adminUsers, setAdminUsers] = useState<AdminUserRecord[]>([]);
   const [adminInvitations, setAdminInvitations] = useState<AdminInvitationRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
@@ -173,6 +178,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setCategories(workspace.categories);
       setProducts(workspace.products);
       setPromotions(workspace.promotions);
+      setCoupons(Array.isArray(workspace.coupons) ? workspace.coupons : []);
       setOrders(workspace.orders);
       setAdminUsers(workspace.adminUsers);
       setAdminInvitations(workspace.adminInvitations);
@@ -556,6 +562,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       id: 'promotions',
       label: t.admin.tabs.promotions,
       icon: <Percent className="w-4 h-4" />,
+      allowed: can('managePromotions'),
+    },
+    {
+      id: 'coupons',
+      label: `${t.admin.tabs.coupons} (${coupons.length})`,
+      icon: <Ticket className="w-4 h-4" />,
       allowed: can('managePromotions'),
     },
     {
@@ -1088,6 +1100,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             />
           )}
 
+          {activeTab === 'coupons' && (
+            <AdminCouponsTab coupons={coupons} onNotify={showToast} />
+          )}
+
           {activeTab === 'homepage' && (
             <AdminHomepageTab
               settings={activeSettings}
@@ -1107,6 +1123,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               products={products}
               orders={orders}
               promotions={promotions}
+              coupons={coupons}
               emailStatus={emailStatus}
               onNotify={showToast}
             />

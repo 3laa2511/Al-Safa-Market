@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { CalendarClock, Pencil, Plus, Tag, Trash2, X } from 'lucide-react';
-import { DEMO_PROMOTIONS, GENERATED_IMAGES } from '../../constants/defaults';
+import { GENERATED_IMAGES } from '../../constants/defaults';
 import { usePreferences } from '../../contexts/PreferencesContext';
 import { interpolate } from '../../i18n/translations';
 import {
@@ -62,8 +62,7 @@ export const AdminPromotionsTab: React.FC<AdminPromotionsTabProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
 
   const displayedList = useMemo(() => {
-    const base = promotions.length > 0 ? promotions : DEMO_PROMOTIONS;
-    return base.filter((promo) => {
+    return promotions.filter((promo) => {
       if (statusFilter === 'all') return true;
       return getPromotionStatus(promo) === statusFilter;
     });

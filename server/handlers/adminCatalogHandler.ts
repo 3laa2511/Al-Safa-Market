@@ -1,12 +1,14 @@
 import {
   DEFAULT_STORE_SETTINGS,
   DEMO_CATEGORIES,
+  DEMO_COUPONS,
   DEMO_PRODUCTS,
   DEMO_PROMOTIONS,
 } from '../../src/constants/defaults';
-import type { Category, Product, Promotion, StoreSettings } from '../../src/types/market';
+import type { Category, Coupon, Product, Promotion, StoreSettings } from '../../src/types/market';
 import { verifyAdminRequest, type AuthenticatedAdmin } from '../authMiddleware';
 import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
+import { normalizeCouponCode } from '../pricing';
 import { isValidDocId } from '../rbacLogic';
 import {
   getSupabaseAdmin,
@@ -82,40 +84,46 @@ function requireAnyPermission(admin: AuthenticatedAdmin, keys: Array<keyof Authe
   throw new ApiError(403, 'PERMISSION_DENIED', `Requires one of: ${keys.join(', ')}`);
 }
 
-function buildProductDbRow(
+function roundCurrency2(amount: number): number {
+  return Math.round(amount * 100) / 100;
+}
+
+export function buildProductDbRow(
   input: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>,
   id: string,
   isCreate: boolean,
   canEditPrices: boolean,
   existingProduct?: Record<string, unknown> | null
 ) {
-  const rawPrice =
+  const numericPrice =
     canEditPrices || isCreate
-      ? Math.max(0.01, Math.min(1000000, Number(input.price)))
+      ? Number(input.price)
       : Number(existingProduct?.price ?? input.price);
+  const rawPrice = Math.max(0.01, Math.min(1000000, roundCurrency2(Number.isFinite(numericPrice) ? numericPrice : 0.01)));
 
-  let computedSalePrice =
-    input.salePrice && Number(input.salePrice) > 0 && Number(input.salePrice) < rawPrice
-      ? Number(input.salePrice)
-      : null;
-
+  let candidateSalePrice: number | null = null;
   if (
-    !computedSalePrice &&
     input.discountType === 'percentage' &&
     input.discountValue &&
-    input.discountValue > 0 &&
-    input.discountValue <= 95
+    Number(input.discountValue) > 0 &&
+    Number(input.discountValue) <= 95
   ) {
-    computedSalePrice = Math.round(rawPrice * (1 - input.discountValue / 100) * 100) / 100;
+    candidateSalePrice = roundCurrency2(rawPrice * (1 - Number(input.discountValue) / 100));
   } else if (
-    !computedSalePrice &&
     input.discountType === 'fixed' &&
     input.discountValue &&
-    input.discountValue > 0 &&
-    input.discountValue < rawPrice
+    Number(input.discountValue) > 0 &&
+    Number(input.discountValue) < rawPrice
   ) {
-    computedSalePrice = Math.round((rawPrice - input.discountValue) * 100) / 100;
+    candidateSalePrice = roundCurrency2(rawPrice - Number(input.discountValue));
+  } else if (input.salePrice && Number.isFinite(Number(input.salePrice))) {
+    candidateSalePrice = roundCurrency2(Number(input.salePrice));
   }
+
+  const computedSalePrice =
+    candidateSalePrice !== null && candidateSalePrice > 0 && candidateSalePrice < rawPrice
+      ? candidateSalePrice
+      : null;
 
   const nameAr = String(input.nameAr ?? input.name ?? '').trim().slice(0, 160);
   const nameEn = String(input.nameEn ?? '').trim().slice(0, 160);
@@ -396,10 +404,14 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
           if (!isValidDocId(id)) throw new ApiError(400, 'INVALID_ID', 'Valid product id required.');
           const rawPrice = Number((body.payload as { price?: number })?.price);
           const rawSale = (body.payload as { salePrice?: number | null })?.salePrice ?? null;
-          const price = Math.max(0.01, Math.min(1000000, rawPrice));
+          if (!Number.isFinite(rawPrice) || rawPrice <= 0) {
+            throw new ApiError(400, 'INVALID_PRICE', 'Valid positive price is required.');
+          }
+          const price = Math.max(0.01, Math.min(1000000, roundCurrency2(rawPrice)));
+          const parsedSale = rawSale !== null ? roundCurrency2(Number(rawSale)) : null;
           const salePrice =
-            rawSale !== null && Number.isFinite(Number(rawSale)) && Number(rawSale) > 0 && Number(rawSale) < price
-              ? Number(rawSale)
+            parsedSale !== null && Number.isFinite(parsedSale) && parsedSale > 0 && parsedSale < price
+              ? parsedSale
               : null;
 
           const { error } = await supabase
@@ -407,6 +419,10 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
             .update({
               price,
               sale_price: salePrice,
+              discount_type: 'none',
+              discount_value: null,
+              discount_start_at: null,
+              discount_end_at: null,
               updated_at: new Date().toISOString(),
             })
             .eq('id', id);
@@ -485,19 +501,24 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
             const nowIso = new Date().toISOString();
             for (const p of prods || []) {
               const price = Number(p.price);
-              const salePrice =
-                pct === 0
-                  ? null
-                  : Math.max(0.01, Math.round(price * (1 - pct / 100) * 100) / 100);
-              await supabase
+              const rawComputed =
+                pct === 0 ? null : roundCurrency2(price * (1 - pct / 100));
+              const safeSale =
+                rawComputed !== null && rawComputed > 0 && rawComputed < price
+                  ? rawComputed
+                  : null;
+              const { error: updErr } = await supabase
                 .from('products')
                 .update({
-                  sale_price: salePrice,
-                  discount_type: pct === 0 ? 'none' : 'percentage',
-                  discount_value: pct === 0 ? null : pct,
+                  sale_price: safeSale,
+                  discount_type: safeSale ? 'percentage' : 'none',
+                  discount_value: safeSale ? pct : null,
                   updated_at: nowIso,
                 })
                 .eq('id', p.id);
+              if (updErr) {
+                throw new ApiError(500, 'BULK_UPDATE_FAILED', updErr.message);
+              }
             }
           }
 
@@ -720,6 +741,149 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
     }
 
     // ------------------------------------------------------------------------
+    // 4b. Coupons
+    // ------------------------------------------------------------------------
+    if (resource === 'coupons') {
+      requireAnyPermission(admin, ['managePromotions']);
+
+      const buildCouponDbRow = (
+        input: Omit<Coupon, 'id' | 'usedCount' | 'createdAt' | 'updatedAt'>
+      ) => {
+        const code = normalizeCouponCode(String(input.code || ''));
+        if (!/^[A-Z0-9_-]{3,32}$/.test(code)) {
+          throw new ApiError(400, 'INVALID_COUPON_CODE', 'Valid coupon code (3-32 chars) required.');
+        }
+        const discountType = input.discountType === 'fixed' ? 'fixed' : 'percentage';
+        const rawValue = Number(input.discountValue);
+        if (!Number.isFinite(rawValue) || rawValue <= 0) {
+          throw new ApiError(400, 'INVALID_DISCOUNT_VALUE', 'Discount value must be positive.');
+        }
+        const discountValue =
+          discountType === 'percentage' ? Math.max(1, Math.min(95, rawValue)) : rawValue;
+        const minOrderAmount = Math.max(0, Number(input.minOrderAmount) || 0);
+        const maxDiscountAmount =
+          input.maxDiscountAmount !== null &&
+          input.maxDiscountAmount !== undefined &&
+          Number.isFinite(Number(input.maxDiscountAmount)) &&
+          Number(input.maxDiscountAmount) > 0
+            ? Number(input.maxDiscountAmount)
+            : null;
+        const maxUses =
+          input.maxUses !== null &&
+          input.maxUses !== undefined &&
+          Number.isFinite(Number(input.maxUses)) &&
+          Number(input.maxUses) >= 1
+            ? Math.floor(Number(input.maxUses))
+            : null;
+        const startAt = input.startAt || new Date().toISOString();
+        const endAt = input.endAt || new Date(Date.now() + 30 * 86400_000).toISOString();
+        if (Date.parse(endAt) <= Date.parse(startAt)) {
+          throw new ApiError(400, 'INVALID_COUPON_DATES', 'End date must be after start date.');
+        }
+
+        return {
+          code,
+          description_ar: String(input.descriptionAr || '').trim().slice(0, 300),
+          description_en: String(input.descriptionEn || '').trim().slice(0, 300),
+          discount_type: discountType,
+          discount_value: discountValue,
+          min_order_amount: minOrderAmount,
+          max_discount_amount: maxDiscountAmount,
+          max_uses: maxUses,
+          start_at: startAt,
+          end_at: endAt,
+          is_active: input.isActive !== false,
+        };
+      };
+
+      if (req.method === 'POST') {
+        const input = (body.payload || {}) as Omit<Coupon, 'id' | 'usedCount' | 'createdAt' | 'updatedAt'>;
+        const id = makeSafeId('coupon');
+        const dbRow = buildCouponDbRow(input);
+
+        const { error } = await supabase.from('coupons').insert({
+          id,
+          ...dbRow,
+          used_count: 0,
+          is_demo: Boolean((input as Partial<Coupon>).isDemo),
+        });
+        if (error) {
+          if (error.code === '23505') {
+            throw new ApiError(409, 'COUPON_CODE_EXISTS', 'Coupon code already exists.');
+          }
+          throw new ApiError(500, 'COUPON_CREATE_FAILED', error.message);
+        }
+
+        await writeAuditLog(supabase, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorRole: admin.role,
+          action: 'COUPON_CREATED',
+          targetType: 'coupons',
+          targetId: id,
+          summary: `Created coupon ${dbRow.code}`,
+        });
+
+        res.status(200).json({ ok: true, id });
+        return;
+      }
+
+      if (req.method === 'PATCH') {
+        const id = String(body.id || '').trim();
+        if (!isValidDocId(id)) throw new ApiError(400, 'INVALID_ID', 'Valid coupon id required.');
+        const input = (body.payload || {}) as Omit<Coupon, 'id' | 'usedCount' | 'createdAt' | 'updatedAt'>;
+        const dbRow = buildCouponDbRow(input);
+
+        const { error } = await supabase
+          .from('coupons')
+          .update({
+            ...dbRow,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', id);
+        if (error) {
+          if (error.code === '23505') {
+            throw new ApiError(409, 'COUPON_CODE_EXISTS', 'Coupon code already exists.');
+          }
+          throw new ApiError(500, 'COUPON_UPDATE_FAILED', error.message);
+        }
+
+        await writeAuditLog(supabase, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorRole: admin.role,
+          action: 'COUPON_UPDATED',
+          targetType: 'coupons',
+          targetId: id,
+          summary: `Updated coupon ${dbRow.code}`,
+        });
+
+        res.status(200).json({ ok: true });
+        return;
+      }
+
+      if (req.method === 'DELETE') {
+        const id = String(body.id || '').trim();
+        if (!isValidDocId(id)) throw new ApiError(400, 'INVALID_ID', 'Valid coupon id required.');
+        const { error } = await supabase.from('coupons').delete().eq('id', id);
+        if (error) throw new ApiError(500, 'COUPON_DELETE_FAILED', error.message);
+
+        await writeAuditLog(supabase, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorRole: admin.role,
+          action: 'COUPON_DELETED',
+          targetType: 'coupons',
+          targetId: id,
+          summary: `Deleted coupon ${id}`,
+        });
+
+        res.status(200).json({ ok: true });
+        return;
+      }
+    }
+
+    // ------------------------------------------------------------------------
     // 5. Demo Catalog Seed / Cleanup
     // ------------------------------------------------------------------------
     if (resource === 'demo') {
@@ -782,6 +946,37 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
           .upsert(promoRows, { onConflict: 'id' });
         if (promoErr) throw new ApiError(500, 'DEMO_SEED_FAILED', promoErr.message);
 
+        const couponRows = DEMO_COUPONS.map((cp) => ({
+          id: cp.id,
+          code: cp.code,
+          description_ar: cp.descriptionAr,
+          description_en: cp.descriptionEn,
+          discount_type: cp.discountType,
+          discount_value: cp.discountValue,
+          min_order_amount: cp.minOrderAmount,
+          max_discount_amount: cp.maxDiscountAmount ?? null,
+          max_uses: cp.maxUses ?? null,
+          used_count: 0,
+          start_at: cp.startAt,
+          end_at: cp.endAt,
+          is_active: cp.isActive,
+          is_demo: true,
+        }));
+        const { error: couponErr } = await supabase
+          .from('coupons')
+          .upsert(couponRows, { onConflict: 'id' });
+        if (couponErr) throw new ApiError(500, 'DEMO_SEED_FAILED', couponErr.message);
+
+        await writeAuditLog(supabase, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorRole: admin.role,
+          action: 'DEMO_CATALOG_SEEDED',
+          targetType: 'demo',
+          targetId: 'demo',
+          summary: `Seeded demo catalog (${prodRows.length} products, ${catRows.length} categories)`,
+        });
+
         res.status(200).json({ ok: true });
         return;
       }
@@ -818,11 +1013,25 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
           removedCatCount = delCats?.length ?? 0;
         }
 
-        await supabase.from('promotions').delete().eq('is_demo', true);
+        const { error: delPromoErr } = await supabase.from('promotions').delete().eq('is_demo', true);
+        if (delPromoErr) throw new ApiError(500, 'DEMO_CLEANUP_FAILED', delPromoErr.message);
+        const { error: delCouponErr } = await supabase.from('coupons').delete().eq('is_demo', true);
+        if (delCouponErr) throw new ApiError(500, 'DEMO_CLEANUP_FAILED', delCouponErr.message);
+
+        const removedCount = (deletedProds?.length ?? 0) + removedCatCount;
+        await writeAuditLog(supabase, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorRole: admin.role,
+          action: 'DEMO_CATALOG_REMOVED',
+          targetType: 'demo',
+          targetId: 'demo',
+          summary: `Removed demo catalog items (${removedCount} items)`,
+        });
 
         res.status(200).json({
           ok: true,
-          removedCount: (deletedProds?.length ?? 0) + removedCatCount,
+          removedCount,
         });
         return;
       }

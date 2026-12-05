@@ -3,9 +3,11 @@ import {
   computeServerOrderPricing,
   generateServerOrderNumber,
   isValidEgyptianMobile,
+  normalizeCouponCode,
   PricingValidationError,
   type CatalogProductRecord,
   type ComputedOrderLine,
+  type CouponRecord,
   type OrderPricingSettings,
   type PromotionRecord,
 } from '../pricing';
@@ -22,15 +24,20 @@ export interface SubmitOrderInputPayload {
     landmark: string;
     preferredDeliveryTime: string;
     notes: string;
+    couponCode?: string;
   };
   normalizedPhone: string;
   items: { productId: string; quantity: number }[];
+  couponCode?: string;
   lang: 'ar' | 'en';
 }
 
 export interface SubmitOrderOutput {
   orderId: string;
   orderNumber: string;
+  originalSubtotal: number;
+  couponCode: string;
+  couponDiscount: number;
   subtotal: number;
   deliveryFee: number;
   total: number;
@@ -39,10 +46,14 @@ export interface SubmitOrderOutput {
 
 export interface OrderSubmissionRepo {
   findExistingByIdempotencyKey(idempotencyKey: string): Promise<SubmitOrderOutput | null>;
-  loadPricingContext(productIds: string[]): Promise<{
+  loadPricingContext(
+    productIds: string[],
+    normalizedCouponCode?: string
+  ): Promise<{
     settings: OrderPricingSettings;
     promotions: PromotionRecord[];
     catalogMap: Map<string, CatalogProductRecord>;
+    coupon?: CouponRecord | null;
   }>;
   commitOrderAtomic(params: {
     orderId: string;
@@ -56,6 +67,10 @@ export interface OrderSubmissionRepo {
     preferredDeliveryTime: string;
     notes: string;
     items: ComputedOrderLine[];
+    originalSubtotal: number;
+    couponId: string | null;
+    couponCode: string;
+    couponDiscount: number;
     subtotal: number;
     deliveryFee: number;
     total: number;
@@ -118,7 +133,14 @@ export async function executeOrderSubmit(
     new Set(payload.items.map((i) => i.productId).filter(isValidDocId))
   ).slice(0, 50);
 
-  const { settings, promotions, catalogMap } = await repo.loadPricingContext(uniqueProductIds);
+  const normalizedCouponCode = normalizeCouponCode(
+    payload.couponCode || payload.input?.couponCode || ''
+  );
+
+  const { settings, promotions, catalogMap, coupon } = await repo.loadPricingContext(
+    uniqueProductIds,
+    normalizedCouponCode || undefined
+  );
 
   let computed;
   try {
@@ -128,6 +150,8 @@ export async function executeOrderSubmit(
       promotions,
       settings,
       lang,
+      couponCode: normalizedCouponCode || undefined,
+      coupon: coupon ?? null,
     });
   } catch (err) {
     if (err instanceof PricingValidationError) {
@@ -165,6 +189,10 @@ export async function executeOrderSubmit(
         ? payload.input.notes.trim().slice(0, 500)
         : '',
     items: computed.items,
+    originalSubtotal: computed.originalSubtotal,
+    couponId: computed.couponId,
+    couponCode: computed.couponCode,
+    couponDiscount: computed.couponDiscount,
     subtotal: computed.subtotal,
     deliveryFee: computed.deliveryFee,
     total: computed.total,
@@ -188,7 +216,9 @@ function createSupabaseOrderRepo(): OrderSubmissionRepo {
     async findExistingByIdempotencyKey(idempotencyKey: string) {
       const { data, error } = await supabase
         .from('orders')
-        .select('id, order_number, subtotal, delivery_fee, total, items')
+        .select(
+          'id, order_number, original_subtotal, coupon_code, coupon_discount, subtotal, delivery_fee, total, items'
+        )
         .eq('idempotency_key', idempotencyKey)
         .maybeSingle();
 
@@ -199,6 +229,9 @@ function createSupabaseOrderRepo(): OrderSubmissionRepo {
       return {
         orderId: String(data.id),
         orderNumber: String(data.order_number),
+        originalSubtotal: Number(data.original_subtotal ?? data.subtotal),
+        couponCode: data.coupon_code ? String(data.coupon_code) : '',
+        couponDiscount: Number(data.coupon_discount ?? 0),
         subtotal: Number(data.subtotal),
         deliveryFee: Number(data.delivery_fee),
         total: Number(data.total),
@@ -206,8 +239,8 @@ function createSupabaseOrderRepo(): OrderSubmissionRepo {
       };
     },
 
-    async loadPricingContext(productIds: string[]) {
-      const [settingsRes, promosRes, productsRes] = await Promise.all([
+    async loadPricingContext(productIds: string[], normalizedCouponCode?: string) {
+      const [settingsRes, promosRes, productsRes, couponRes] = await Promise.all([
         supabase
           .from('store_settings')
           .select('is_open, online_ordering_enabled, delivery_fee, free_delivery_threshold, minimum_order')
@@ -217,6 +250,13 @@ function createSupabaseOrderRepo(): OrderSubmissionRepo {
         productIds.length > 0
           ? supabase.from('products').select('*').in('id', productIds)
           : Promise.resolve({ data: [], error: null }),
+        normalizedCouponCode
+          ? supabase
+              .from('coupons')
+              .select('*')
+              .eq('code', normalizedCouponCode)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
       ]);
 
       if (settingsRes.error) {
@@ -227,6 +267,9 @@ function createSupabaseOrderRepo(): OrderSubmissionRepo {
       }
       if (productsRes.error) {
         throw new ApiError(500, 'PRODUCTS_LOAD_FAILED', productsRes.error.message);
+      }
+      if (couponRes.error) {
+        throw new ApiError(500, 'COUPON_LOAD_FAILED', couponRes.error.message);
       }
 
       const settings: OrderPricingSettings = settingsRes.data
@@ -287,7 +330,32 @@ function createSupabaseOrderRepo(): OrderSubmissionRepo {
         });
       }
 
-      return { settings, promotions, catalogMap };
+      const couponRow = couponRes.data as Record<string, unknown> | null;
+      const coupon: CouponRecord | null = couponRow
+        ? {
+            id: String(couponRow.id),
+            code: String(couponRow.code ?? '').trim().toUpperCase(),
+            descriptionAr: String(couponRow.description_ar ?? ''),
+            descriptionEn: String(couponRow.description_en ?? ''),
+            discountType: couponRow.discount_type === 'fixed' ? 'fixed' : 'percentage',
+            discountValue: Number(couponRow.discount_value ?? 0),
+            minOrderAmount: Number(couponRow.min_order_amount ?? 0),
+            maxDiscountAmount:
+              couponRow.max_discount_amount !== null && couponRow.max_discount_amount !== undefined
+                ? Number(couponRow.max_discount_amount)
+                : null,
+            maxUses:
+              couponRow.max_uses !== null && couponRow.max_uses !== undefined
+                ? Number(couponRow.max_uses)
+                : null,
+            usedCount: Number(couponRow.used_count ?? 0),
+            startAt: String(couponRow.start_at ?? ''),
+            endAt: String(couponRow.end_at ?? ''),
+            isActive: couponRow.is_active !== false,
+          }
+        : null;
+
+      return { settings, promotions, catalogMap, coupon };
     },
 
     async commitOrderAtomic(params) {
@@ -307,6 +375,10 @@ function createSupabaseOrderRepo(): OrderSubmissionRepo {
         p_delivery_fee: params.deliveryFee,
         p_total: params.total,
         p_status_history: params.statusHistory,
+        p_original_subtotal: params.originalSubtotal,
+        p_coupon_code: params.couponCode,
+        p_coupon_discount: params.couponDiscount,
+        p_coupon_id: params.couponId,
       });
 
       if (error) {
@@ -315,6 +387,9 @@ function createSupabaseOrderRepo(): OrderSubmissionRepo {
           const code = msg.match(/(PRODUCT_UNAVAILABLE|INSUFFICIENT_STOCK):[a-zA-Z0-9_-]+/)?.[0] || msg;
           throw new ApiError(409, code, code);
         }
+        if (msg.includes('COUPON_UNAVAILABLE:')) {
+          throw new ApiError(409, 'COUPON_UNAVAILABLE', 'COUPON_UNAVAILABLE');
+        }
         throw new ApiError(500, 'ORDER_COMMIT_FAILED', msg);
       }
 
@@ -322,6 +397,9 @@ function createSupabaseOrderRepo(): OrderSubmissionRepo {
       return {
         orderId: String(row.orderId || params.orderId),
         orderNumber: String(row.orderNumber || params.orderNumber),
+        originalSubtotal: Number(row.originalSubtotal ?? params.originalSubtotal),
+        couponCode: String(row.couponCode ?? params.couponCode),
+        couponDiscount: Number(row.couponDiscount ?? params.couponDiscount),
         subtotal: Number(row.subtotal ?? params.subtotal),
         deliveryFee: Number(row.deliveryFee ?? params.deliveryFee),
         total: Number(row.total ?? params.total),

@@ -142,6 +142,11 @@ export async function handleOrderNotify(req: ApiRequest, res: ApiResponse): Prom
         </table>
         <div style="margin-top:16px;font-size:15px;">
           <p style="margin:4px 0;">المجموع الفرعي: ${order.subtotal} ج.م</p>
+          ${
+            order.couponDiscount > 0
+              ? `<p style="margin:4px 0;color:#15803d;">خصم الكوبون (${escapeHtml(order.couponCode || 'COUPON')}): -${order.couponDiscount} ج.م</p>`
+              : ''
+          }
           <p style="margin:4px 0;">رسوم التوصيل: ${order.deliveryFee} ج.م</p>
           <p style="margin:8px 0;font-size:18px;color:#F97316;"><strong>الإجمالي النهائي: ${order.total} ج.م (الدفع عند الاستلام)</strong></p>
         </div>

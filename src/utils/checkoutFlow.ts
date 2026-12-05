@@ -37,6 +37,7 @@ export async function executeCheckoutSubmission(params: {
     input,
     normalizedPhone,
     items: items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+    couponCode: input.couponCode?.trim() ? input.couponCode.trim().toUpperCase() : undefined,
     lang,
   });
 
@@ -51,6 +52,9 @@ export async function executeCheckoutSubmission(params: {
     notes: input.notes.trim(),
     items: result.items,
     subtotal: result.subtotal,
+    originalSubtotal: result.originalSubtotal ?? result.subtotal,
+    couponCode: result.couponCode ? result.couponCode : undefined,
+    couponDiscount: result.couponDiscount ?? 0,
     deliveryFee: result.deliveryFee,
     total: result.total,
     pricingSource: 'server',

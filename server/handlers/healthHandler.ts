@@ -43,11 +43,12 @@ export async function handleHealth(req: ApiRequest, res: ApiResponse): Promise<v
 
   try {
     const supabase = getSupabaseAdmin();
-    const [settingsCheck, productsCheck, ordersCheck, adminUsersCheck, bucketCheck] =
+    const [settingsCheck, productsCheck, ordersCheck, couponsCheck, adminUsersCheck, bucketCheck] =
       await Promise.all([
         supabase.from('store_settings').select('id').limit(1),
         supabase.from('products').select('id').limit(1),
         supabase.from('orders').select('id').limit(1),
+        supabase.from('coupons').select('id').limit(1),
         supabase.from('admin_users').select('uid').limit(1),
         supabase.storage.getBucket('store-assets'),
       ]);
@@ -56,6 +57,7 @@ export async function handleHealth(req: ApiRequest, res: ApiResponse): Promise<v
       settingsCheck.error?.message,
       productsCheck.error?.message,
       ordersCheck.error?.message,
+      couponsCheck.error?.message,
       adminUsersCheck.error?.message,
     ].filter(Boolean);
 

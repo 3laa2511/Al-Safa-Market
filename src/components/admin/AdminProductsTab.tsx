@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Download,
   Eye,
   EyeOff,
   Loader2,
@@ -32,6 +33,7 @@ import {
   getLocalizedProductName,
   hasMissingEnglishTranslation,
 } from '../../utils/marketLogic';
+import { downloadCsvFile, exportProductsCsv } from '../../utils/csvExport';
 import {
   bulkDeleteProducts,
   bulkUpdateProducts,
@@ -403,6 +405,17 @@ export const AdminProductsTab: React.FC<AdminProductsTabProps> = ({
       setFormError(t.admin.products.priceErrorMsg);
       return;
     }
+    if (formState.discountType === 'percentage') {
+      if (!discountValNum || discountValNum <= 0 || discountValNum > 95) {
+        setFormError(t.admin.products.priceErrorMsg);
+        return;
+      }
+    } else if (formState.discountType === 'fixed') {
+      if (!discountValNum || discountValNum <= 0 || discountValNum >= priceNum) {
+        setFormError(t.admin.products.priceErrorMsg);
+        return;
+      }
+    }
 
     setSaving(true);
     try {
@@ -422,7 +435,7 @@ export const AdminProductsTab: React.FC<AdminProductsTabProps> = ({
         price: priceNum,
         salePrice: saleNum,
         discountType: formState.discountType,
-        discountValue: discountValNum,
+        discountValue: formState.discountType === 'none' ? null : discountValNum,
         discountStartAt: formState.discountStartAt
           ? new Date(formState.discountStartAt).toISOString()
           : null,
@@ -635,14 +648,31 @@ export const AdminProductsTab: React.FC<AdminProductsTabProps> = ({
             </select>
           </div>
 
-          <button
-            type="button"
-            onClick={openCreateModal}
-            className="min-h-[42px] px-4 py-2 rounded-xl bg-[#F97316] hover:bg-[#EA580C] text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer shrink-0 transition-colors"
-          >
-            <Plus className="w-4 h-4" />
-            <span>{t.admin.products.addNewBtn}</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="export-products-csv-btn"
+              disabled={filteredProducts.length === 0}
+              onClick={() => {
+                const csv = exportProductsCsv(filteredProducts, categories, lang);
+                const stamp = new Date().toISOString().slice(0, 10);
+                downloadCsvFile(`alsafa-products-${stamp}.csv`, csv);
+              }}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#D5D9D2] dark:border-white/15 bg-white dark:bg-[#1C222B] text-xs font-bold flex items-center justify-center gap-1.5 hover:border-[#F97316] disabled:opacity-40 cursor-pointer shrink-0 transition-colors"
+            >
+              <Download className="w-4 h-4 text-[#F97316]" />
+              <span>{t.admin.products.exportCsvBtn}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={openCreateModal}
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-[#F97316] hover:bg-[#EA580C] text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer shrink-0 transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{t.admin.products.addNewBtn}</span>
+            </button>
+          </div>
         </div>
 
         {/* Bulk Actions Bar */}
@@ -828,7 +858,7 @@ export const AdminProductsTab: React.FC<AdminProductsTabProps> = ({
                             </span>
                           )}
                           {product.trackStock && typeof product.stockQuantity === 'number' && (
-                            <span className="text-[11px] font-mono-num text-[#687078] dark:text-[#9CA3AF]">
+                            <span className="text-[11px] font-tabular text-[#687078] dark:text-[#9CA3AF]">
                               · {interpolate(t.productModal.stockRemaining, { count: product.stockQuantity })}
                             </span>
                           )}
@@ -1162,7 +1192,22 @@ export const AdminProductsTab: React.FC<AdminProductsTabProps> = ({
                     min="0.5"
                     required
                     value={formState.price}
-                    onChange={(e) => setFormState((s) => ({ ...s, price: e.target.value }))}
+                    onChange={(e) => {
+                      const nextPrice = e.target.value;
+                      setFormState((s) => {
+                        const pNum = Number(nextPrice);
+                        const dVal = Number(s.discountValue);
+                        let nextSale = s.salePrice;
+                        if (s.discountType === 'percentage' && pNum > 0 && dVal > 0 && dVal <= 95) {
+                          const calc = Math.round(pNum * (1 - dVal / 100) * 100) / 100;
+                          nextSale = calc > 0 && calc < pNum ? String(calc) : '';
+                        } else if (s.discountType === 'fixed' && pNum > 0 && dVal > 0 && dVal < pNum) {
+                          const calc = Math.round((pNum - dVal) * 100) / 100;
+                          nextSale = calc > 0 && calc < pNum ? String(calc) : '';
+                        }
+                        return { ...s, price: nextPrice, salePrice: nextSale };
+                      });
+                    }}
                     className={`${INPUT_CLASS} font-tabular`}
                   />
                 </div>
@@ -1175,7 +1220,14 @@ export const AdminProductsTab: React.FC<AdminProductsTabProps> = ({
                     step="0.5"
                     min="0"
                     value={formState.salePrice}
-                    onChange={(e) => setFormState((s) => ({ ...s, salePrice: e.target.value }))}
+                    onChange={(e) =>
+                      setFormState((s) => ({
+                        ...s,
+                        salePrice: e.target.value,
+                        discountType: 'none',
+                        discountValue: '',
+                      }))
+                    }
                     className={`${INPUT_CLASS} font-tabular`}
                   />
                 </div>
@@ -1212,12 +1264,25 @@ export const AdminProductsTab: React.FC<AdminProductsTabProps> = ({
                   </label>
                   <select
                     value={formState.discountType}
-                    onChange={(e) =>
-                      setFormState((s) => ({
-                        ...s,
-                        discountType: e.target.value as DiscountType,
-                      }))
-                    }
+                    onChange={(e) => {
+                      const nextType = e.target.value as DiscountType;
+                      setFormState((s) => {
+                        if (nextType === 'none') {
+                          return { ...s, discountType: 'none', discountValue: '', salePrice: '' };
+                        }
+                        const pNum = Number(s.price);
+                        const dVal = Number(s.discountValue);
+                        let nextSale = '';
+                        if (nextType === 'percentage' && pNum > 0 && dVal > 0 && dVal <= 95) {
+                          const calc = Math.round(pNum * (1 - dVal / 100) * 100) / 100;
+                          nextSale = calc > 0 && calc < pNum ? String(calc) : '';
+                        } else if (nextType === 'fixed' && pNum > 0 && dVal > 0 && dVal < pNum) {
+                          const calc = Math.round((pNum - dVal) * 100) / 100;
+                          nextSale = calc > 0 && calc < pNum ? String(calc) : '';
+                        }
+                        return { ...s, discountType: nextType, salePrice: nextSale };
+                      });
+                    }}
                     className={INPUT_CLASS}
                   >
                     <option value="none">{t.admin.products.discountTypeNone}</option>
@@ -1235,7 +1300,22 @@ export const AdminProductsTab: React.FC<AdminProductsTabProps> = ({
                     min="0"
                     disabled={formState.discountType === 'none'}
                     value={formState.discountValue}
-                    onChange={(e) => setFormState((s) => ({ ...s, discountValue: e.target.value }))}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setFormState((s) => {
+                        const pNum = Number(s.price);
+                        const dVal = Number(nextVal);
+                        let nextSale = '';
+                        if (s.discountType === 'percentage' && pNum > 0 && dVal > 0 && dVal <= 95) {
+                          const calc = Math.round(pNum * (1 - dVal / 100) * 100) / 100;
+                          nextSale = calc > 0 && calc < pNum ? String(calc) : '';
+                        } else if (s.discountType === 'fixed' && pNum > 0 && dVal > 0 && dVal < pNum) {
+                          const calc = Math.round((pNum - dVal) * 100) / 100;
+                          nextSale = calc > 0 && calc < pNum ? String(calc) : '';
+                        }
+                        return { ...s, discountValue: nextVal, salePrice: nextSale };
+                      });
+                    }}
                     className={`${INPUT_CLASS} font-tabular disabled:opacity-50`}
                   />
                 </div>
@@ -1357,11 +1437,11 @@ export const AdminProductsTab: React.FC<AdminProductsTabProps> = ({
                 <div className="flex gap-2">
                   <input
                     type="text"
-                    dir="ltr"
+                    dir={galleryUrlInput ? 'ltr' : dir}
                     value={galleryUrlInput}
                     onChange={(e) => setGalleryUrlInput(e.target.value)}
                     placeholder={t.admin.products.galleryAddPlaceholder}
-                    className={`flex-1 text-xs text-left ${INPUT_CLASS}`}
+                    className={`flex-1 text-xs ${galleryUrlInput ? 'text-left' : 'text-start'} ${INPUT_CLASS}`}
                   />
                   <button
                     type="button"

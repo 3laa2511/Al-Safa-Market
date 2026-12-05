@@ -10,15 +10,18 @@ import type {
   AdminPermissions,
   AdminRole,
   AdminUserRecord,
+  AppliedCouponPreview,
   AuditLogEntry,
   Category,
   CheckoutFormInput,
+  Coupon,
   Order,
   OrderItemSnapshot,
   OrderStatus,
   Product,
   Promotion,
   StoreSettings,
+  TrackedOrderView,
 } from '../types/market';
 import { getSupabaseAccessToken, supabase } from './supabaseClient';
 
@@ -139,6 +142,52 @@ export function subscribePublicStoreRealtime(onChange: () => void): () => void {
   };
 }
 
+export async function validateCouponCodePreview(
+  code: string,
+  subtotal: number
+): Promise<AppliedCouponPreview> {
+  const res = await fetch('/api/store/public', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'validate_coupon', code, subtotal }),
+  });
+  return parseApiJson<AppliedCouponPreview>(res);
+}
+
+export async function trackCustomerOrder(
+  orderNumber: string,
+  customerPhone: string
+): Promise<{
+  configured: boolean;
+  found: boolean;
+  order?: TrackedOrderView;
+  errorCode?: string;
+}> {
+  const res = await fetch('/api/orders/track', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ orderNumber, customerPhone }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    configured?: boolean;
+    found?: boolean;
+    order?: TrackedOrderView;
+    error?: string;
+  };
+  if (!res.ok) {
+    return {
+      configured: payload.configured !== false,
+      found: false,
+      errorCode: payload.error || `HTTP_${res.status}`,
+    };
+  }
+  return {
+    configured: Boolean(payload.configured),
+    found: Boolean(payload.found),
+    order: payload.order,
+  };
+}
+
 // ============================================================================
 // Server-Authoritative Order Submission
 // ============================================================================
@@ -148,12 +197,16 @@ export interface SubmitOrderInputPayload {
   input: CheckoutFormInput;
   normalizedPhone: string;
   items: { productId: string; quantity: number }[];
+  couponCode?: string;
   lang: 'ar' | 'en';
 }
 
 export interface SubmitOrderOutput {
   orderId: string;
   orderNumber: string;
+  originalSubtotal?: number;
+  couponCode?: string;
+  couponDiscount?: number;
   subtotal: number;
   deliveryFee: number;
   total: number;
@@ -204,6 +257,7 @@ export interface AdminWorkspaceData {
   categories: Category[];
   products: Product[];
   promotions: Promotion[];
+  coupons: Coupon[];
   orders: Order[];
   adminUsers: AdminUserRecord[];
   adminInvitations: AdminInvitationRecord[];
@@ -445,6 +499,45 @@ export async function deletePromotion(id: string): Promise<void> {
       body: JSON.stringify({ resource: 'promotions', id }),
     },
     true
+  );
+}
+
+export async function createCoupon(
+  input: Omit<Coupon, 'id' | 'usedCount' | 'createdAt' | 'updatedAt'>
+): Promise<string> {
+  const res = await adminFetch<{ id: string }>(
+    '/api/admin/catalog',
+    {
+      method: 'POST',
+      body: JSON.stringify({ resource: 'coupons', payload: input }),
+    },
+    false
+  );
+  return res.id;
+}
+
+export async function updateCoupon(
+  id: string,
+  input: Omit<Coupon, 'id' | 'usedCount' | 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  await adminFetch(
+    '/api/admin/catalog',
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ resource: 'coupons', id, payload: input }),
+    },
+    false
+  );
+}
+
+export async function deleteCoupon(id: string): Promise<void> {
+  await adminFetch(
+    '/api/admin/catalog',
+    {
+      method: 'DELETE',
+      body: JSON.stringify({ resource: 'coupons', id }),
+    },
+    false
   );
 }
 

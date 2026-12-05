@@ -28,6 +28,22 @@ export interface PromotionRecord {
   isActive: boolean;
 }
 
+export interface CouponRecord {
+  id: string;
+  code: string;
+  descriptionAr?: string;
+  descriptionEn?: string;
+  discountType: 'percentage' | 'fixed';
+  discountValue: number;
+  minOrderAmount: number;
+  maxDiscountAmount?: number | null;
+  maxUses?: number | null;
+  usedCount: number;
+  startAt: string;
+  endAt: string;
+  isActive: boolean;
+}
+
 export interface OrderPricingSettings {
   isOpen: boolean;
   onlineOrderingEnabled?: boolean;
@@ -54,6 +70,10 @@ export interface ComputedOrderLine {
 
 export interface ComputedServerPricingResult {
   items: ComputedOrderLine[];
+  originalSubtotal: number;
+  couponId: string | null;
+  couponCode: string;
+  couponDiscount: number;
   subtotal: number;
   deliveryFee: number;
   total: number;
@@ -177,15 +197,117 @@ export function resolveAuthoritativeUnitPrice(
   };
 }
 
+export function normalizeCouponCode(rawCode: string): string {
+  return String(rawCode || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '');
+}
+
+export type CouponRejectionReason =
+  | 'COUPON_NOT_FOUND'
+  | 'COUPON_INACTIVE'
+  | 'COUPON_NOT_STARTED'
+  | 'COUPON_EXPIRED'
+  | 'COUPON_USAGE_LIMIT'
+  | 'COUPON_MIN_ORDER_NOT_MET';
+
+export function evaluateServerCoupon(params: {
+  coupon: CouponRecord | null | undefined;
+  subtotal: number;
+  now?: Date;
+}):
+  | {
+      valid: true;
+      couponId: string;
+      code: string;
+      discountAmount: number;
+    }
+  | {
+      valid: false;
+      reason: CouponRejectionReason;
+    } {
+  const { coupon, subtotal, now = new Date() } = params;
+  if (!coupon) {
+    return { valid: false, reason: 'COUPON_NOT_FOUND' };
+  }
+  if (!coupon.isActive) {
+    return { valid: false, reason: 'COUPON_INACTIVE' };
+  }
+  const nowMs = now.getTime();
+  if (coupon.startAt) {
+    const startMs = Date.parse(coupon.startAt);
+    if (!Number.isNaN(startMs) && nowMs < startMs) {
+      return { valid: false, reason: 'COUPON_NOT_STARTED' };
+    }
+  }
+  if (coupon.endAt) {
+    const endMs = Date.parse(coupon.endAt);
+    if (!Number.isNaN(endMs) && nowMs > endMs) {
+      return { valid: false, reason: 'COUPON_EXPIRED' };
+    }
+  }
+  if (
+    typeof coupon.maxUses === 'number' &&
+    coupon.maxUses > 0 &&
+    coupon.usedCount >= coupon.maxUses
+  ) {
+    return { valid: false, reason: 'COUPON_USAGE_LIMIT' };
+  }
+
+  const subtotalPiasters = Math.max(0, toPiasters(subtotal));
+  const minOrderPiasters = Math.max(0, toPiasters(Number(coupon.minOrderAmount) || 0));
+  if (subtotalPiasters < minOrderPiasters) {
+    return { valid: false, reason: 'COUPON_MIN_ORDER_NOT_MET' };
+  }
+
+  let discountPiasters = 0;
+  if (coupon.discountType === 'percentage') {
+    const pct = Math.min(95, Math.max(0, Number(coupon.discountValue) || 0));
+    discountPiasters = Math.round((subtotalPiasters * pct) / 100);
+    if (
+      typeof coupon.maxDiscountAmount === 'number' &&
+      Number.isFinite(coupon.maxDiscountAmount) &&
+      coupon.maxDiscountAmount > 0
+    ) {
+      discountPiasters = Math.min(discountPiasters, toPiasters(coupon.maxDiscountAmount));
+    }
+  } else {
+    discountPiasters = Math.max(0, toPiasters(Number(coupon.discountValue) || 0));
+  }
+
+  // Leave at least 1 EGP (100 piasters) on item subtotal so cash-on-delivery orders stay > 0
+  const maxAllowedDiscountPiasters = Math.max(0, subtotalPiasters - 100);
+  const clampedPiasters = Math.min(discountPiasters, maxAllowedDiscountPiasters);
+
+  return {
+    valid: true,
+    couponId: coupon.id,
+    code: normalizeCouponCode(coupon.code),
+    discountAmount: fromPiasters(clampedPiasters),
+  };
+}
+
 export function computeServerOrderPricing(params: {
   requestedItems: RequestedOrderItem[];
   catalogMap: Map<string, CatalogProductRecord>;
   promotions: PromotionRecord[];
   settings: OrderPricingSettings;
   lang: 'ar' | 'en';
+  couponCode?: string | null;
+  coupon?: CouponRecord | null;
   now?: Date;
 }): ComputedServerPricingResult {
-  const { requestedItems, catalogMap, promotions, settings, lang, now = new Date() } = params;
+  const {
+    requestedItems,
+    catalogMap,
+    promotions,
+    settings,
+    lang,
+    couponCode,
+    coupon,
+    now = new Date(),
+  } = params;
 
   if (!settings.isOpen || settings.onlineOrderingEnabled === false) {
     throw new PricingValidationError('STORE_CLOSED', 'failed-precondition');
@@ -252,19 +374,59 @@ export function computeServerOrderPricing(params: {
     throw new PricingValidationError('BELOW_MINIMUM_ORDER', 'failed-precondition');
   }
 
+  const normalizedRequestedCode = normalizeCouponCode(couponCode || '');
+  let appliedCouponId: string | null = null;
+  let appliedCouponCode = '';
+  let couponDiscountPiasters = 0;
+
+  if (normalizedRequestedCode) {
+    const evalRes = evaluateServerCoupon({
+      coupon:
+        coupon && normalizeCouponCode(coupon.code) === normalizedRequestedCode ? coupon : null,
+      subtotal: fromPiasters(subtotalPiasters),
+      now,
+    });
+    if (!evalRes.valid) {
+      throw new PricingValidationError(evalRes.reason, 'failed-precondition');
+    }
+    appliedCouponId = evalRes.couponId;
+    appliedCouponCode = evalRes.code;
+    couponDiscountPiasters = toPiasters(evalRes.discountAmount);
+  }
+
   const thresholdPiasters = toPiasters(Math.max(0, Number(settings.freeDeliveryThreshold) || 0));
   const freeApplied = thresholdPiasters > 0 && subtotalPiasters >= thresholdPiasters;
   const deliveryFeePiasters = freeApplied
     ? 0
     : toPiasters(Math.max(0, Number(settings.deliveryFee) || 0));
-  const totalPiasters = subtotalPiasters + deliveryFeePiasters;
+
+  const discountedSubtotalPiasters = Math.max(100, subtotalPiasters - couponDiscountPiasters);
+  const totalPiasters = discountedSubtotalPiasters + deliveryFeePiasters;
 
   return {
     items: lines,
+    originalSubtotal: fromPiasters(subtotalPiasters),
+    couponId: appliedCouponId,
+    couponCode: appliedCouponCode,
+    couponDiscount: fromPiasters(couponDiscountPiasters),
     subtotal: fromPiasters(subtotalPiasters),
     deliveryFee: fromPiasters(deliveryFeePiasters),
     total: fromPiasters(totalPiasters),
   };
+}
+
+export function normalizeEgyptianMobile(rawPhone: string): string {
+  const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+  const ascii = String(rawPhone || '')
+    .replace(/[٠-٩]/g, (d) => String(arabicDigits.indexOf(d)))
+    .replace(/[\s\-().+]/g, '');
+  if (ascii.startsWith('20') && ascii.length === 12 && ascii[2] === '1') {
+    return `0${ascii.slice(2)}`;
+  }
+  if (ascii.startsWith('0020') && ascii.length === 14 && ascii[4] === '1') {
+    return `0${ascii.slice(4)}`;
+  }
+  return ascii;
 }
 
 export function isValidEgyptianMobile(phone: string): boolean {

@@ -69,7 +69,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/70 flex items-end sm:items-center justify-center p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="pdp-title"
@@ -156,8 +156,11 @@ export const ProductModal: React.FC<ProductModalProps> = ({
                     </span>
                   )}
                   {product.sku && (
-                    <span className="font-mono-num">
-                      {t.productModal.skuLabel} {product.sku}
+                    <span>
+                      {t.productModal.skuLabel}{' '}
+                      <span dir="ltr" className="font-mono-num">
+                        {product.sku}
+                      </span>
                     </span>
                   )}
                 </div>

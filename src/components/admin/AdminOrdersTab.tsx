@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Clock, ExternalLink, MessageCircle, Printer, Search, X } from 'lucide-react';
+import { Clock, Download, ExternalLink, MessageCircle, Printer, Search, X } from 'lucide-react';
 import { usePreferences } from '../../contexts/PreferencesContext';
 import { translateUnit } from '../../i18n/translations';
 import type { Order, OrderStatus, StoreSettings } from '../../types/market';
@@ -8,6 +8,7 @@ import {
   formatCurrency,
   formatDateTime,
 } from '../../utils/marketLogic';
+import { downloadCsvFile, exportOrdersCsv } from '../../utils/csvExport';
 import { updateOrderStatus } from '../../services/storeService';
 
 interface AdminOrdersTabProps {
@@ -104,6 +105,21 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
                 {st === 'all' ? `${t.common.all} (${orders.length})` : t.orderStatus[st]}
               </button>
             ))}
+
+            <button
+              type="button"
+              data-testid="export-orders-csv-btn"
+              disabled={filteredOrders.length === 0}
+              onClick={() => {
+                const csv = exportOrdersCsv(filteredOrders, lang);
+                const stamp = new Date().toISOString().slice(0, 10);
+                downloadCsvFile(`alsafa-orders-${stamp}.csv`, csv);
+              }}
+              className="px-3 py-1.5 rounded-lg border border-[#D5D9D2] dark:border-white/15 bg-white dark:bg-[#1C222B] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:border-[#F97316] disabled:opacity-40 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-[#F97316]" />
+              <span>{t.admin.orders.exportCsvBtn}</span>
+            </button>
           </div>
         </div>
 
@@ -332,6 +348,17 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
                   <span>{t.cart.subtotal}:</span>
                   <span className="font-tabular">{formatCurrency(selectedOrder.subtotal, lang)}</span>
                 </div>
+                {Number(selectedOrder.couponDiscount || 0) > 0 && (
+                  <div className="flex justify-between text-emerald-600 dark:text-emerald-400 font-semibold">
+                    <span>
+                      {t.admin.orders.couponLabel}
+                      {selectedOrder.couponCode ? ` (${selectedOrder.couponCode})` : ''}:
+                    </span>
+                    <span className="font-tabular">
+                      -{formatCurrency(Number(selectedOrder.couponDiscount), lang)}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between text-[#687078] dark:text-[#9CA3AF]">
                   <span>{t.cart.deliveryFee}:</span>
                   <span className="font-tabular">

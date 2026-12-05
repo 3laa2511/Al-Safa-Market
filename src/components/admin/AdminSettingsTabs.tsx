@@ -5,6 +5,7 @@ import { usePreferences } from '../../contexts/PreferencesContext';
 import { interpolate } from '../../i18n/translations';
 import type {
   Category,
+  Coupon,
   EmailServiceStatus,
   Order,
   Product,
@@ -341,6 +342,7 @@ interface AdminStoreSettingsTabProps {
   products: Product[];
   orders: Order[];
   promotions: Promotion[];
+  coupons?: Coupon[];
   emailStatus: EmailServiceStatus | null;
   onNotify: (type: 'ok' | 'err', text: string) => void;
 }
@@ -351,6 +353,7 @@ export const AdminStoreSettingsTab: React.FC<AdminStoreSettingsTabProps> = ({
   products,
   orders,
   promotions,
+  coupons = [],
   emailStatus,
   onNotify,
 }) => {
@@ -417,6 +420,7 @@ export const AdminStoreSettingsTab: React.FC<AdminStoreSettingsTabProps> = ({
       categories,
       products,
       promotions,
+      coupons,
       orders,
     };
     const blob = new Blob([JSON.stringify(snapshot, null, 2)], {

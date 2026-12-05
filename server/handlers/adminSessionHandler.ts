@@ -6,6 +6,7 @@ import {
   mapAdminUserRow,
   mapAuditLogRow,
   mapCategoryRow,
+  mapCouponRow,
   mapOrderRow,
   mapProductRow,
   mapPromotionRow,
@@ -35,6 +36,7 @@ export async function handleAdminSession(req: ApiRequest, res: ApiResponse): Pro
       categoriesRes,
       productsRes,
       promotionsRes,
+      couponsRes,
       ordersRes,
       teamRes,
       invitesRes,
@@ -44,6 +46,9 @@ export async function handleAdminSession(req: ApiRequest, res: ApiResponse): Pro
       supabase.from('categories').select('*').order('sort_order', { ascending: true }),
       supabase.from('products').select('*').order('sort_order', { ascending: true }),
       supabase.from('promotions').select('*').order('sort_order', { ascending: true }),
+      isOwner || perms.managePromotions
+        ? supabase.from('coupons').select('*').order('created_at', { ascending: false })
+        : Promise.resolve({ data: [], error: null }),
       isOwner || perms.manageOrders
         ? supabase.from('orders').select('*').order('created_at', { ascending: false }).limit(250)
         : Promise.resolve({ data: [], error: null }),
@@ -66,6 +71,7 @@ export async function handleAdminSession(req: ApiRequest, res: ApiResponse): Pro
     if (categoriesRes.error) throw categoriesRes.error;
     if (productsRes.error) throw productsRes.error;
     if (promotionsRes.error) throw promotionsRes.error;
+    if (couponsRes.error) throw couponsRes.error;
     if (ordersRes.error) throw ordersRes.error;
     if (teamRes.error) throw teamRes.error;
     if (invitesRes.error) throw invitesRes.error;
@@ -82,6 +88,9 @@ export async function handleAdminSession(req: ApiRequest, res: ApiResponse): Pro
       ),
       promotions: (promotionsRes.data || []).map((r) =>
         mapPromotionRow(r as Record<string, unknown>)
+      ),
+      coupons: (couponsRes.data || []).map((r) =>
+        mapCouponRow(r as Record<string, unknown>)
       ),
       orders: (ordersRes.data || []).map((r) => mapOrderRow(r as Record<string, unknown>)),
       adminUsers: (teamRes.data || []).map((r) =>

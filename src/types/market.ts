@@ -225,6 +225,9 @@ export interface Order {
   notes: string;
   items: OrderItemSnapshot[];
   subtotal: number;
+  originalSubtotal?: number;
+  couponCode?: string;
+  couponDiscount?: number;
   deliveryFee: number;
   total: number;
   pricingSource?: 'client' | 'server';
@@ -236,6 +239,73 @@ export interface Order {
   updatedAt?: unknown;
 }
 
+export interface Coupon {
+  id: string;
+  code: string;
+  descriptionAr: string;
+  descriptionEn: string;
+  discountType: 'percentage' | 'fixed';
+  discountValue: number;
+  minOrderAmount: number;
+  maxDiscountAmount?: number | null;
+  maxUses?: number | null;
+  usedCount: number;
+  startAt: string;
+  endAt: string;
+  isActive: boolean;
+  isDemo?: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface AppliedCouponPreview {
+  valid: boolean;
+  code: string;
+  discountType: 'percentage' | 'fixed';
+  discountValue: number;
+  minOrderAmount: number;
+  maxDiscountAmount?: number | null;
+  discountAmount: number;
+  descriptionAr?: string;
+  descriptionEn?: string;
+  reason?: string;
+}
+
+export interface TrackedOrderView {
+  orderNumber: string;
+  status: OrderStatus;
+  statusHistory: Array<{
+    status: OrderStatus;
+    updatedAt: string;
+    note?: string;
+  }>;
+  deliveryArea: string;
+  items: OrderItemSnapshot[];
+  subtotal: number;
+  couponCode?: string;
+  couponDiscount?: number;
+  deliveryFee: number;
+  total: number;
+  createdAt?: string;
+  estimatedDeliveryTimeAr?: string;
+  estimatedDeliveryTimeEn?: string;
+}
+
+export interface LocalOrderReceipt {
+  orderNumber: string;
+  customerPhone: string;
+  status: OrderStatus;
+  statusHistory: Array<{ status: OrderStatus; updatedAt: string; note?: string }>;
+  deliveryArea: string;
+  items: OrderItemSnapshot[];
+  subtotal: number;
+  couponCode?: string;
+  couponDiscount?: number;
+  deliveryFee: number;
+  total: number;
+  createdAt: string;
+}
+
 export interface CheckoutFormInput {
   customerName: string;
   customerPhone: string;
@@ -244,6 +314,7 @@ export interface CheckoutFormInput {
   landmark: string;
   preferredDeliveryTime: string;
   notes: string;
+  couponCode?: string;
 }
 
 export interface EmailServiceStatus {

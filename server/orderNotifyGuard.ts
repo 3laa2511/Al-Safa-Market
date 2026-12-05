@@ -22,6 +22,8 @@ export interface OrderNotifyBodyInput {
   notes?: string;
   items: OrderNotifyItemInput[];
   subtotal: number;
+  couponCode?: string;
+  couponDiscount?: number;
   deliveryFee: number;
   total: number;
   storeNameAr?: string;
@@ -39,6 +41,8 @@ export interface ValidatedOrderNotifyPayload {
   storeNameAr: string;
   items: OrderNotifyItemInput[];
   subtotal: number;
+  couponCode: string;
+  couponDiscount: number;
   deliveryFee: number;
   total: number;
 }
@@ -144,7 +148,13 @@ export function validateOrderNotifyPayload(
     return { ok: false, error: 'INVALID_ORDER_TOTALS' };
   }
 
+  const rawCouponDiscount = body.couponDiscount ?? 0;
+  if (!isFiniteNonNeg(rawCouponDiscount) || rawCouponDiscount > body.subtotal) {
+    return { ok: false, error: 'INVALID_COUPON_DISCOUNT' };
+  }
+
   const subtotal = roundMoney(body.subtotal);
+  const couponDiscount = roundMoney(rawCouponDiscount);
   const deliveryFee = roundMoney(body.deliveryFee);
   const total = roundMoney(body.total);
   const computedSubtotal = computedSubtotalPiasters / 100;
@@ -152,10 +162,15 @@ export function validateOrderNotifyPayload(
   if (Math.abs(subtotal - computedSubtotal) > 0.5) {
     return { ok: false, error: 'SUBTOTAL_MISMATCH' };
   }
-  if (Math.abs(total - roundMoney(subtotal + deliveryFee)) > 0.05) {
+  const expectedDiscountedSubtotal = couponDiscount > 0 ? Math.max(1, roundMoney(subtotal - couponDiscount)) : subtotal;
+  if (Math.abs(total - roundMoney(expectedDiscountedSubtotal + deliveryFee)) > 0.05) {
     return { ok: false, error: 'TOTAL_MISMATCH' };
   }
 
+  const couponCode =
+    typeof body.couponCode === 'string'
+      ? body.couponCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 40)
+      : '';
   const landmark = typeof body.landmark === 'string' ? body.landmark.trim().slice(0, 200) : '';
   const preferredDeliveryTime =
     typeof body.preferredDeliveryTime === 'string'
@@ -181,6 +196,8 @@ export function validateOrderNotifyPayload(
       storeNameAr,
       items: sanitizedItems,
       subtotal,
+      couponCode,
+      couponDiscount,
       deliveryFee,
       total,
     },

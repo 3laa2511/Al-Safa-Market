@@ -5,6 +5,7 @@ import {
   buildWhatsAppOrderMessage,
   buildWhatsAppUrl,
   calculateCartTotals,
+  computeClientCouponDiscount,
   filterAndSortProducts,
   formatCurrency,
   getDiscountPercent,
@@ -560,10 +561,18 @@ test('admin authorization email and RBAC permission checks enforce primary owner
   assert.equal(hasAdminPermission('Alaa.moagaza2016@gmail.com', null, 'manageAdmins'), true);
 });
 
-test('resolveOrderSubmitError maps server pricing, stock, storeClosed, and network errors cleanly', () => {
+test('resolveOrderSubmitError maps server pricing, coupon, stock, storeClosed, and network errors cleanly', () => {
   assert.equal(
     resolveOrderSubmitError(new Error('STORE_CLOSED'), 'en'),
     TRANSLATIONS.en.checkout.validation.storeClosed
+  );
+  assert.equal(
+    resolveOrderSubmitError(new Error('COUPON_EXPIRED'), 'en'),
+    TRANSLATIONS.en.coupons.errors.COUPON_EXPIRED
+  );
+  assert.equal(
+    resolveOrderSubmitError(new Error('COUPON_USAGE_LIMIT'), 'ar'),
+    TRANSLATIONS.ar.coupons.errors.COUPON_USAGE_LIMIT
   );
   assert.equal(
     resolveOrderSubmitError(new Error('OUT_OF_STOCK'), 'ar').includes('بالمخزون'),
@@ -579,5 +588,71 @@ test('resolveOrderSubmitError maps server pricing, stock, storeClosed, and netwo
     resolveOrderSubmitError(new Error('Network timeout'), 'ar'),
     TRANSLATIONS.ar.checkout.submitError
   );
+});
+
+test('computeClientCouponDiscount, calculateCartTotals with coupon, and buildWhatsAppOrderMessage handle coupons cleanly', () => {
+  const coupon = {
+    valid: true,
+    code: 'SAFA10',
+    discountType: 'percentage' as const,
+    discountValue: 10,
+    minOrderAmount: 100,
+    maxDiscountAmount: 25,
+    discountAmount: 25,
+  };
+
+  assert.equal(computeClientCouponDiscount(90, coupon), 0);
+  assert.equal(computeClientCouponDiscount(150, coupon), 15);
+  assert.equal(computeClientCouponDiscount(400, coupon), 25);
+
+  const items: CartItem[] = [
+    {
+      productId: 'p1',
+      name: 'زيت',
+      nameAr: 'زيت',
+      nameEn: 'Oil',
+      imageUrl: '',
+      unit: 'لتر',
+      price: 300,
+      salePrice: null,
+      quantity: 1,
+    },
+  ];
+
+  // Original subtotal = 300 >= freeDeliveryThreshold 300 => deliveryFee 0, net total = 275
+  const totals = calculateCartTotals(
+    items,
+    { deliveryFee: 20, minimumOrder: 50, freeDeliveryThreshold: 300 },
+    coupon
+  );
+  assert.equal(totals.originalSubtotal, 300);
+  assert.equal(totals.couponCode, 'SAFA10');
+  assert.equal(totals.couponDiscount, 25);
+  assert.equal(totals.deliveryFee, 0);
+  assert.equal(totals.total, 275);
+
+  const waEn = buildWhatsAppOrderMessage(
+    {
+      orderNumber: 'SF-261203-1111',
+      customerName: 'Nadia',
+      customerPhone: '01012345678',
+      deliveryArea: 'Maadi',
+      deliveryAddress: '10 Road 9',
+      landmark: '',
+      preferredDeliveryTime: '',
+      notes: '',
+      items: [
+        { productId: 'p1', name: 'Oil', unit: 'Liter', unitPrice: 300, quantity: 1, lineTotal: 300 },
+      ],
+      subtotal: 300,
+      couponCode: 'SAFA10',
+      couponDiscount: 25,
+      deliveryFee: 0,
+      total: 275,
+    },
+    'Al Safa Market',
+    'en'
+  );
+  assert.match(waEn, /Coupon \(SAFA10\): -25 EGP/);
 });
 

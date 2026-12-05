@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Clock,
   MapPin,
@@ -14,8 +14,10 @@ import {
 import { usePreferences } from '../contexts/PreferencesContext';
 import { interpolate } from '../i18n/translations';
 import type {
+  AppliedCouponPreview,
   CartItem,
   Category,
+  OrderItemSnapshot,
   Product,
   ProductSortOption,
   Promotion,
@@ -41,6 +43,8 @@ import { ProductCard } from './ProductCard';
 import { ProductModal } from './ProductModal';
 import { CartDrawer } from './CartDrawer';
 import { CheckoutModal } from './CheckoutModal';
+import { OfflineIndicator } from './OfflineIndicator';
+import { OrderTrackingModal } from './OrderTrackingModal';
 import { SmartImage } from './SmartImage';
 
 interface StorefrontViewProps {
@@ -51,6 +55,11 @@ interface StorefrontViewProps {
   loading: boolean;
   isUsingDemoData: boolean;
   cart: CartItem[];
+  appliedCoupon: AppliedCouponPreview | null;
+  openCartSignal?: number;
+  onApplyCoupon: (coupon: AppliedCouponPreview) => void;
+  onRemoveCoupon: () => void;
+  onReorderItems: (items: OrderItemSnapshot[]) => void;
   onAddToCart: (product: Product, quantity?: number) => void;
   onUpdateCartQuantity: (productId: string, nextQty: number) => void;
   onRemoveFromCart: (productId: string) => void;
@@ -66,6 +75,11 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
   loading,
   isUsingDemoData,
   cart,
+  appliedCoupon,
+  openCartSignal = 0,
+  onApplyCoupon,
+  onRemoveCoupon,
+  onReorderItems,
   onAddToCart,
   onUpdateCartQuantity,
   onRemoveFromCart,
@@ -80,7 +94,14 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [cartOpen, setCartOpen] = useState(false);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [trackingOpen, setTrackingOpen] = useState(false);
   const [promoDismissed, setPromoDismissed] = useState(false);
+
+  useEffect(() => {
+    if (openCartSignal > 0) {
+      setCartOpen(true);
+    }
+  }, [openCartSignal]);
 
   const visibleProducts = useMemo(() => {
     if (settings.showUnavailableProducts) return products;
@@ -99,7 +120,10 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
     return map;
   }, [cart]);
 
-  const cartTotals = useMemo(() => calculateCartTotals(cart, settings), [cart, settings]);
+  const cartTotals = useMemo(
+    () => calculateCartTotals(cart, settings, appliedCoupon),
+    [cart, settings, appliedCoupon]
+  );
 
   const activeBanners = useMemo(() => sortBanners(settings.banners, true), [settings.banners]);
   const orderedSections = useMemo(
@@ -704,6 +728,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         onOpenCart={() => setCartOpen(true)}
+        onOpenTracking={() => setTrackingOpen(true)}
         onNavigateSection={navigateSection}
         onGoToAdmin={onGoToAdmin}
         promoDismissed={promoDismissed}
@@ -984,6 +1009,9 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
         isOpen={cartOpen}
         items={cart}
         settings={settings}
+        appliedCoupon={appliedCoupon}
+        onApplyCoupon={onApplyCoupon}
+        onRemoveCoupon={onRemoveCoupon}
         onClose={() => setCartOpen(false)}
         onUpdateQuantity={onUpdateCartQuantity}
         onRemoveItem={onRemoveFromCart}
@@ -998,9 +1026,24 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
         isOpen={checkoutOpen}
         items={cart}
         settings={settings}
+        appliedCoupon={appliedCoupon}
+        onApplyCoupon={onApplyCoupon}
+        onRemoveCoupon={onRemoveCoupon}
         onClose={() => setCheckoutOpen(false)}
         onOrderSuccessClearCart={onClearCart}
       />
+
+      <OrderTrackingModal
+        isOpen={trackingOpen}
+        settings={settings}
+        onClose={() => setTrackingOpen(false)}
+        onReorderItems={(orderItems) => {
+          setTrackingOpen(false);
+          onReorderItems(orderItems);
+        }}
+      />
+
+      <OfflineIndicator />
     </div>
   );
 };

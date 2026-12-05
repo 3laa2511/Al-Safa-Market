@@ -56,6 +56,34 @@ test('validateOrderNotifyPayload accepts valid order snapshot and rejects tamper
     orderNumber: 'SPOOFED-1',
   });
   assert.deepEqual(badOrderNum, { ok: false, error: 'INVALID_ORDER_NUMBER' });
+
+  const validCoupon = validateOrderNotifyPayload({
+    ...makeValidOrderPayload(),
+    couponCode: 'safa10',
+    couponDiscount: 20.5,
+    total: 170,
+  });
+  assert.equal(validCoupon.ok, true);
+  if (validCoupon.ok) {
+    assert.equal(validCoupon.data.couponCode, 'SAFA10');
+    assert.equal(validCoupon.data.couponDiscount, 20.5);
+  }
+
+  const excessiveDiscount = validateOrderNotifyPayload({
+    ...makeValidOrderPayload(),
+    couponCode: 'EVIL999',
+    couponDiscount: 500,
+    total: 20,
+  });
+  assert.deepEqual(excessiveDiscount, { ok: false, error: 'INVALID_COUPON_DISCOUNT' });
+
+  const mismatchedCouponTotal = validateOrderNotifyPayload({
+    ...makeValidOrderPayload(),
+    couponCode: 'SAFA10',
+    couponDiscount: 20,
+    total: 190.5,
+  });
+  assert.deepEqual(mismatchedCouponTotal, { ok: false, error: 'TOTAL_MISMATCH' });
 });
 
 test('OrderNotifyRateLimiter deduplicates orderNumber and enforces IP rate cap', () => {

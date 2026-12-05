@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Al Safa Market">
+  <defs>
+    <linearGradient id="safaBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FB923C" />
+      <stop offset="100%" stop-color="#EA580C" />
+    </linearGradient>
+    <linearGradient id="safaInner" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1C222B" />
+      <stop offset="100%" stop-color="#0B0D10" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#safaBg)" />
+  <rect x="44" y="44" width="424" height="424" rx="88" fill="url(#safaInner)" />
+  <circle cx="384" cy="128" r="24" fill="#22C55E" />
+  <path d="M372 128 C372 115, 386 108, 396 118 C392 132, 380 136, 372 128 Z" fill="#FFFFFF" opacity="0.9" />
+  <path
+    d="M158 178 C158 164 170 154 184 154 H328 C342 154 354 164 354 178 V212 H374 C386 212 396 222 396 234 V328 C396 350 378 368 356 368 H156 C134 368 116 350 116 328 V234 C116 222 126 212 138 212 H158 V178 Z M194 212 H318 V186 H194 V212 Z"
+    fill="url(#safaBg)"
+    opacity="0.18"
+  />
+  <text
+    x="256"
+    y="302"
+    text-anchor="middle"
+    font-family="Cairo, Tajawal, Arial, sans-serif"
+    font-size="220"
+    font-weight="800"
+    fill="#F97316"
+  >ص</text>
+  <rect x="176" y="376" width="160" height="14" rx="7" fill="#F97316" />
+</svg>

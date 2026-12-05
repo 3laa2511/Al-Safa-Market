@@ -67,9 +67,59 @@ export interface TranslationDictionary {
     products: string;
     offers: string;
     contact: string;
+    trackOrder: string;
     cart: string;
     adminPortal: string;
     dismissPromo: string;
+  };
+  pwa: {
+    installBtn: string;
+    installIosBtn: string;
+    iosModalTitle: string;
+    iosStep1: string;
+    iosStep2: string;
+    offlineBanner: string;
+  };
+  tracking: {
+    buttonLabel: string;
+    modalTitle: string;
+    subtitle: string;
+    orderNumberLabel: string;
+    orderNumberPlaceholder: string;
+    phoneLabel: string;
+    phonePlaceholder: string;
+    lookupBtn: string;
+    searchingBtn: string;
+    recentOrdersLabel: string;
+    notFoundError: string;
+    invalidInputError: string;
+    demoLocalNote: string;
+    statusTimelineTitle: string;
+    itemsTitle: string;
+    deliveryAreaLabel: string;
+    estimatedTimeLabel: string;
+    reorderBtn: string;
+    reorderedToast: string;
+  };
+  coupons: {
+    title: string;
+    inputPlaceholder: string;
+    applyBtn: string;
+    applyingBtn: string;
+    removeBtn: string;
+    appliedBadge: string;
+    discountLabel: string;
+    demoHint: string;
+    errors: {
+      COUPON_NOT_FOUND: string;
+      COUPON_INACTIVE: string;
+      COUPON_NOT_STARTED: string;
+      COUPON_EXPIRED: string;
+      COUPON_USAGE_LIMIT: string;
+      COUPON_MIN_ORDER_NOT_MET: string;
+      RATE_LIMITED: string;
+      GENERIC: string;
+    };
   };
   storefront: {
     openNowBadge: string;
@@ -242,6 +292,7 @@ export interface TranslationDictionary {
       products: string;
       categories: string;
       promotions: string;
+      coupons: string;
       orders: string;
       homepage: string;
       appearance: string;
@@ -302,6 +353,7 @@ export interface TranslationDictionary {
       sortPriceDesc: string;
       sortNewest: string;
       addNewBtn: string;
+      exportCsvBtn: string;
       emptyList: string;
       priceLabel: string;
       salePriceLabel: string;
@@ -519,8 +571,44 @@ export interface TranslationDictionary {
       updateStatusLabel: string;
       historyLabel: string;
       printBtn: string;
+      exportCsvBtn: string;
+      couponLabel: string;
       whatsappCustomerBtn: string;
       statusSavedMsg: string;
+    };
+    coupons: {
+      heading: string;
+      subheading: string;
+      addBtn: string;
+      emptyList: string;
+      colCode: string;
+      colDiscount: string;
+      colMinOrder: string;
+      colUsage: string;
+      colValidity: string;
+      colStatus: string;
+      createTitle: string;
+      editTitle: string;
+      codeLabel: string;
+      descArLabel: string;
+      descEnLabel: string;
+      discountTypeLabel: string;
+      discountValueLabel: string;
+      minOrderLabel: string;
+      maxDiscountLabel: string;
+      maxUsesLabel: string;
+      startAtLabel: string;
+      endAtLabel: string;
+      activeToggleLabel: string;
+      unlimitedLabel: string;
+      savedMsg: string;
+      deletedMsg: string;
+      confirmDeleteTitle: string;
+      confirmDeleteBody: string;
+      validationCode: string;
+      validationDiscount: string;
+      validationDates: string;
+      duplicateCodeError: string;
     };
     administrators: {
       heading: string;
@@ -622,9 +710,59 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
       products: 'المنتجات',
       offers: 'العروض',
       contact: 'تواصل معنا',
+      trackOrder: 'تتبع طلبي',
       cart: 'السلة',
       adminPortal: 'لوحة الإدارة',
       dismissPromo: 'إغلاق الشريط الترويجي',
+    },
+    pwa: {
+      installBtn: 'تثبيت التطبيق',
+      installIosBtn: 'تثبيت على iPhone',
+      iosModalTitle: 'تثبيت تطبيق الصفا ماركت على iPhone / iPad',
+      iosStep1: '١. اضغط على زر المشاركة (Share) في شريط متصفح Safari بالأسفل.',
+      iosStep2: '٢. مرّر للأسفل واختر «إضافة إلى الشاشة الرئيسية» (Add to Home Screen).',
+      offlineBanner: 'أنت تتصفح بدون اتصال بالإنترنت — يتم عرض البيانات المحفوظة مؤقتًا.',
+    },
+    tracking: {
+      buttonLabel: 'تتبع طلبي',
+      modalTitle: 'تتبع حالة الطلب',
+      subtitle: 'أدخل رقم الطلب ورقم الموبايل المسجل لمتابعة حالة التجهيز والتوصيل وإعادة الطلب بنقرة واحدة',
+      orderNumberLabel: 'رقم الطلب',
+      orderNumberPlaceholder: 'مثال: SF-260601-1234',
+      phoneLabel: 'رقم الموبايل المصري',
+      phonePlaceholder: '01012345678',
+      lookupBtn: 'تتبع الآن',
+      searchingBtn: 'جاري البحث...',
+      recentOrdersLabel: 'طلباتك الأخيرة على هذا الجهاز:',
+      notFoundError: 'لم نجد طلبًا مطابقًا لرقم الطلب والموبايل المدخلين.',
+      invalidInputError: 'يرجى إدخال رقم طلب صحيح (SF-XXXXXX-XXXX) ورقم موبايل مصري مكون من ١١ رقمًا.',
+      demoLocalNote: 'تم عرض نسخة الإيصال المحفوظة محليًا في وضع المعاينة.',
+      statusTimelineTitle: 'مراحل تجهيز وتوصيل الطلب',
+      itemsTitle: 'محتويات الطلب',
+      deliveryAreaLabel: 'منطقة التوصيل',
+      estimatedTimeLabel: 'الوقت التقديري للتوصيل',
+      reorderBtn: 'إعادة طلب نفس المنتجات',
+      reorderedToast: 'تمت إضافة منتجات الطلب إلى سلتك بنجاح',
+    },
+    coupons: {
+      title: 'كود الخصم / الكوبون',
+      inputPlaceholder: 'أدخل كود الخصم (مثال: SAFA10)',
+      applyBtn: 'تطبيق',
+      applyingBtn: 'جاري التحقق...',
+      removeBtn: 'إزالة الكوبون',
+      appliedBadge: 'تم تفعيل كوبون {code}',
+      discountLabel: 'خصم الكوبون',
+      demoHint: 'أكواد للتجربة: SAFA10 أو WELCOME20',
+      errors: {
+        COUPON_NOT_FOUND: 'كود الخصم غير صحيح أو غير مسجل.',
+        COUPON_INACTIVE: 'هذا الكوبون معطّل حاليًا.',
+        COUPON_NOT_STARTED: 'لم يبدأ موعد تفعيل هذا الكوبون بعد.',
+        COUPON_EXPIRED: 'انتهت صلاحية هذا الكوبون.',
+        COUPON_USAGE_LIMIT: 'تم استنفاد الحد الأقصى لاستخدام هذا الكوبون.',
+        COUPON_MIN_ORDER_NOT_MET: 'الحد الأدنى للطلب لتفعيل هذا الكوبون هو {min}.',
+        RATE_LIMITED: 'تم إرسال محاولات كثيرة. يرجى الانتظار دقيقة ثم المحاولة مجددًا.',
+        GENERIC: 'تعذر التحقق من كود الخصم حاليًا.',
+      },
     },
     storefront: {
       openNowBadge: 'مفتوح الآن للطلبات',
@@ -811,6 +949,7 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         products: 'المنتجات والأسعار',
         categories: 'الأقسام',
         promotions: 'العروض والحملات',
+        coupons: 'كوبونات الخصم',
         orders: 'الطلبات',
         homepage: 'الصفحة الرئيسية',
         appearance: 'مظهر المتجر',
@@ -872,6 +1011,7 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         sortPriceDesc: 'الأعلى سعرًا',
         sortNewest: 'الأحدث',
         addNewBtn: 'إضافة منتج جديد',
+        exportCsvBtn: 'تصدير CSV',
         emptyList: 'لا توجد منتجات مطابقة للتصفية الحالية.',
         priceLabel: 'السعر',
         salePriceLabel: 'سعر العرض',
@@ -1092,8 +1232,44 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         updateStatusLabel: 'تحديث حالة الطلب:',
         historyLabel: 'سجل تحديثات الحالة',
         printBtn: 'طباعة تفاصيل الطلب',
+        exportCsvBtn: 'تصدير الطلبات CSV',
+        couponLabel: 'خصم الكوبون',
         whatsappCustomerBtn: 'مراسلة العميل عبر واتساب',
         statusSavedMsg: 'تم تحديث حالة الطلب بنجاح',
+      },
+      coupons: {
+        heading: 'إدارة كوبونات وأكواد الخصم',
+        subheading: 'إنشاء أكواد خصم بنسبة مئوية أو مبلغ ثابت مع شروط الحد الأدنى وحد الاستخدام',
+        addBtn: 'إضافة كوبون جديد',
+        emptyList: 'لا توجد كوبونات خصم مضافة بعد.',
+        colCode: 'الكود',
+        colDiscount: 'الخصم',
+        colMinOrder: 'الحد الأدنى',
+        colUsage: 'الاستخدام',
+        colValidity: 'الصلاحية',
+        colStatus: 'الحالة',
+        createTitle: 'إنشاء كوبون خصم جديد',
+        editTitle: 'تعديل كوبون الخصم',
+        codeLabel: 'كود الخصم (أحرف إنجليزية وأرقام) *',
+        descArLabel: 'الوصف للعميل (عربي)',
+        descEnLabel: 'الوصف للعميل (إنجليزي)',
+        discountTypeLabel: 'نوع الخصم',
+        discountValueLabel: 'قيمة الخصم',
+        minOrderLabel: 'الحد الأدنى للطلب (جنيه)',
+        maxDiscountLabel: 'الحد الأقصى للخصم (للنسبة % — اختياري)',
+        maxUsesLabel: 'الحد الأقصى لعدد مرات الاستخدام (اختياري)',
+        startAtLabel: 'تاريخ البدء *',
+        endAtLabel: 'تاريخ الانتهاء *',
+        activeToggleLabel: 'تفعيل الكوبون',
+        unlimitedLabel: 'غير محدود',
+        savedMsg: 'تم حفظ الكوبون بنجاح',
+        deletedMsg: 'تم حذف الكوبون بنجاح',
+        confirmDeleteTitle: 'تأكيد حذف الكوبون',
+        confirmDeleteBody: 'هل أنت متأكد من حذف كوبون «{code}»؟',
+        validationCode: 'يجب أن يتكون الكود من ٣ إلى ٣٢ حرفًا/رقمًا إنجليزيًا بدون مسافات.',
+        validationDiscount: 'تحقق من قيمة الخصم (١–٩٥ للنسبة المئوية أو مبلغ أكبر من ٠).',
+        validationDates: 'يجب أن يكون تاريخ الانتهاء بعد تاريخ البدء.',
+        duplicateCodeError: 'كود الخصم هذا مستخدم بالفعل. اختر كودًا آخر.',
       },
       administrators: {
         heading: 'المديرون والصلاحيات (OWNER فقط)',
@@ -1199,9 +1375,59 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
       products: 'Products',
       offers: 'Offers',
       contact: 'Contact',
+      trackOrder: 'Track Order',
       cart: 'Cart',
       adminPortal: 'Dashboard',
       dismissPromo: 'Dismiss promo banner',
+    },
+    pwa: {
+      installBtn: 'Install App',
+      installIosBtn: 'Install on iPhone',
+      iosModalTitle: 'Install Al Safa Market on iPhone / iPad',
+      iosStep1: '1. Tap the Share button in Safari bottom toolbar.',
+      iosStep2: '2. Scroll down and tap "Add to Home Screen".',
+      offlineBanner: 'You are offline — browsing cached storefront data.',
+    },
+    tracking: {
+      buttonLabel: 'Track Order',
+      modalTitle: 'Track Your Order',
+      subtitle: 'Enter your order number and mobile number to check live preparation status or reorder in one tap',
+      orderNumberLabel: 'Order Number',
+      orderNumberPlaceholder: 'e.g. SF-260601-1234',
+      phoneLabel: 'Egyptian Mobile Number',
+      phonePlaceholder: '01012345678',
+      lookupBtn: 'Track Order',
+      searchingBtn: 'Searching...',
+      recentOrdersLabel: 'Your recent orders on this device:',
+      notFoundError: 'No matching order was found for that order number and mobile.',
+      invalidInputError: 'Please enter a valid order number (SF-XXXXXX-XXXX) and 11-digit Egyptian mobile.',
+      demoLocalNote: 'Showing your locally saved order receipt in preview mode.',
+      statusTimelineTitle: 'Order Status Timeline',
+      itemsTitle: 'Order Items',
+      deliveryAreaLabel: 'Delivery Area',
+      estimatedTimeLabel: 'Estimated Delivery',
+      reorderBtn: 'Reorder All Items',
+      reorderedToast: 'Order items added back to your cart',
+    },
+    coupons: {
+      title: 'Promo / Discount Code',
+      inputPlaceholder: 'Enter code (e.g. SAFA10)',
+      applyBtn: 'Apply',
+      applyingBtn: 'Checking...',
+      removeBtn: 'Remove coupon',
+      appliedBadge: 'Coupon {code} applied',
+      discountLabel: 'Coupon Discount',
+      demoHint: 'Try demo codes: SAFA10 or WELCOME20',
+      errors: {
+        COUPON_NOT_FOUND: 'Invalid or unrecognized coupon code.',
+        COUPON_INACTIVE: 'This coupon is currently inactive.',
+        COUPON_NOT_STARTED: 'This coupon is not active yet.',
+        COUPON_EXPIRED: 'This coupon has expired.',
+        COUPON_USAGE_LIMIT: 'This coupon has reached its maximum usage limit.',
+        COUPON_MIN_ORDER_NOT_MET: 'Minimum order subtotal for this coupon is {min}.',
+        RATE_LIMITED: 'Too many attempts. Please wait a minute and try again.',
+        GENERIC: 'Unable to validate coupon code right now.',
+      },
     },
     storefront: {
       openNowBadge: 'Open Now',
@@ -1388,6 +1614,7 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         products: 'Products',
         categories: 'Categories',
         promotions: 'Promotions',
+        coupons: 'Promo Coupons',
         orders: 'Orders',
         homepage: 'Homepage Layout',
         appearance: 'Appearance',
@@ -1449,6 +1676,7 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         sortPriceDesc: 'Highest Price',
         sortNewest: 'Newest',
         addNewBtn: 'Add Product',
+        exportCsvBtn: 'Export CSV',
         emptyList: 'No products match your current filters.',
         priceLabel: 'Price',
         salePriceLabel: 'Sale Price',
@@ -1669,8 +1897,44 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         updateStatusLabel: 'Update Order Status:',
         historyLabel: 'Status History',
         printBtn: 'Print Order',
+        exportCsvBtn: 'Export CSV',
+        couponLabel: 'Coupon Discount',
         whatsappCustomerBtn: 'Message Customer on WhatsApp',
         statusSavedMsg: 'Order status updated successfully',
+      },
+      coupons: {
+        heading: 'Promo Coupons Management',
+        subheading: 'Create percentage or fixed-discount coupon codes with minimum order and usage limits',
+        addBtn: 'Add Coupon',
+        emptyList: 'No promo coupons created yet.',
+        colCode: 'Code',
+        colDiscount: 'Discount',
+        colMinOrder: 'Min Order',
+        colUsage: 'Usage',
+        colValidity: 'Validity Window',
+        colStatus: 'Status',
+        createTitle: 'Create Promo Coupon',
+        editTitle: 'Edit Promo Coupon',
+        codeLabel: 'Coupon Code (Letters & Numbers) *',
+        descArLabel: 'Customer Description (Arabic)',
+        descEnLabel: 'Customer Description (English)',
+        discountTypeLabel: 'Discount Type',
+        discountValueLabel: 'Discount Value',
+        minOrderLabel: 'Minimum Order Subtotal (EGP)',
+        maxDiscountLabel: 'Max Discount Cap (for % — Optional)',
+        maxUsesLabel: 'Max Total Uses (Optional)',
+        startAtLabel: 'Start Date & Time *',
+        endAtLabel: 'End Date & Time *',
+        activeToggleLabel: 'Active Coupon',
+        unlimitedLabel: 'Unlimited',
+        savedMsg: 'Coupon saved successfully',
+        deletedMsg: 'Coupon deleted successfully',
+        confirmDeleteTitle: 'Confirm Coupon Deletion',
+        confirmDeleteBody: 'Are you sure you want to delete coupon "{code}"?',
+        validationCode: 'Coupon code must be 3–32 alphanumeric characters with no spaces.',
+        validationDiscount: 'Check discount value (1–95 for percentage, or > 0 for fixed amount).',
+        validationDates: 'End date/time must be after start date/time.',
+        duplicateCodeError: 'This coupon code already exists. Choose a different code.',
       },
       administrators: {
         heading: 'Administrators & RBAC (OWNER Only)',

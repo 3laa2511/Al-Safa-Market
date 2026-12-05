@@ -6,7 +6,15 @@ import {
   DEMO_PRODUCTS,
   DEMO_PROMOTIONS,
 } from './constants/defaults';
-import type { CartItem, Category, Product, Promotion, StoreSettings } from './types/market';
+import type {
+  AppliedCouponPreview,
+  CartItem,
+  Category,
+  OrderItemSnapshot,
+  Product,
+  Promotion,
+  StoreSettings,
+} from './types/market';
 import { supabase } from './services/supabaseClient';
 import {
   fetchPublicStoreSnapshot,
@@ -45,6 +53,8 @@ export function AppContent() {
   const [hasPersistedSettings, setHasPersistedSettings] = useState(false);
   const [isDemoMode, setIsDemoMode] = useState(true);
   const [cart, setCart] = useState<CartItem[]>(loadInitialCart);
+  const [appliedCoupon, setAppliedCoupon] = useState<AppliedCouponPreview | null>(null);
+  const [openCartSignal, setOpenCartSignal] = useState(0);
 
   useEffect(() => {
     const onPopState = () => setPathname(window.location.pathname);
@@ -116,6 +126,9 @@ export function AppContent() {
     } catch {
       // Ignore storage quota errors cleanly
     }
+    if (cart.length === 0) {
+      setAppliedCoupon(null);
+    }
   }, [cart]);
 
   const effectiveSettings: StoreSettings = storeSettingsDoc ?? DEFAULT_STORE_SETTINGS;
@@ -181,6 +194,47 @@ export function AppContent() {
     });
   };
 
+  const handleReorderItems = (orderItems: OrderItemSnapshot[]) => {
+    if (!Array.isArray(orderItems) || orderItems.length === 0) return;
+    const productById = new Map(activeProducts.map((p) => [p.id, p]));
+    setCart((prev) => {
+      const next = [...prev];
+      for (const snap of orderItems) {
+        const safeQty = Math.max(1, Math.min(50, Math.floor(snap.quantity || 1)));
+        const liveProduct = productById.get(snap.productId);
+        if (liveProduct && (!liveProduct.isActive || !liveProduct.isAvailable)) {
+          continue;
+        }
+        const effectiveUnitPrice = liveProduct
+          ? getEffectiveProductDiscount(liveProduct, activePromotions).finalPrice
+          : snap.unitPrice;
+        const existingIndex = next.findIndex((c) => c.productId === snap.productId);
+        if (existingIndex >= 0) {
+          next[existingIndex] = {
+            ...next[existingIndex],
+            effectiveUnitPrice,
+            quantity: Math.min(50, next[existingIndex].quantity + safeQty),
+          };
+        } else {
+          next.push({
+            productId: snap.productId,
+            name: liveProduct ? liveProduct.name : snap.name,
+            nameAr: liveProduct ? liveProduct.nameAr ?? liveProduct.name : snap.name,
+            nameEn: liveProduct ? liveProduct.nameEn ?? '' : snap.name,
+            imageUrl: liveProduct?.imageUrl || '',
+            unit: liveProduct?.unit || snap.unit,
+            price: liveProduct?.price ?? snap.unitPrice,
+            salePrice: liveProduct?.salePrice ?? null,
+            effectiveUnitPrice,
+            quantity: safeQty,
+          });
+        }
+      }
+      return next;
+    });
+    setOpenCartSignal((n) => n + 1);
+  };
+
   const handleUpdateCartQuantity = (productId: string, nextQty: number) => {
     if (nextQty <= 0) {
       setCart((prev) => prev.filter((item) => item.productId !== productId));
@@ -201,6 +255,7 @@ export function AppContent() {
 
   const handleClearCart = () => {
     setCart([]);
+    setAppliedCoupon(null);
   };
 
   if (pathname.startsWith('/admin')) {
@@ -226,6 +281,11 @@ export function AppContent() {
       loading={loadingCatalog}
       isUsingDemoData={isUsingDemoData}
       cart={cart}
+      appliedCoupon={appliedCoupon}
+      openCartSignal={openCartSignal}
+      onApplyCoupon={(coupon) => setAppliedCoupon(coupon)}
+      onRemoveCoupon={() => setAppliedCoupon(null)}
+      onReorderItems={handleReorderItems}
       onAddToCart={handleAddToCart}
       onUpdateCartQuantity={handleUpdateCartQuantity}
       onRemoveFromCart={handleRemoveFromCart}

@@ -16,6 +16,7 @@ import {
   handleOrderNotify,
 } from './server/handlers/orderNotifyHandler';
 import { handleOrderSubmit } from './server/handlers/orderSubmitHandler';
+import { handleOrderTrack } from './server/handlers/orderTrackHandler';
 import { handlePublicStore } from './server/handlers/publicStoreHandler';
 
 dotenv.config();
@@ -36,8 +37,9 @@ async function startServer() {
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/api/health', (req, res) => handleHealth(req, res));
-  app.get('/api/store/public', (req, res) => handlePublicStore(req, res));
+  app.all('/api/store/public', (req, res) => handlePublicStore(req, res));
   app.post('/api/orders/submit', (req, res) => handleOrderSubmit(req, res));
+  app.post('/api/orders/track', (req, res) => handleOrderTrack(req, res));
   app.post('/api/orders/notify', (req, res) => handleOrderNotify(req, res));
   app.get('/api/email/status', (req, res) => handleEmailStatus(req, res));
   app.post('/api/email/test', (req, res) => handleEmailTest(req, res));

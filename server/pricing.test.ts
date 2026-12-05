@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   computeServerOrderPricing,
+  evaluateServerCoupon,
   isValidEgyptianMobile,
   PricingValidationError,
   type CatalogProductRecord,
+  type CouponRecord,
   type PromotionRecord,
 } from './pricing';
 
@@ -227,6 +229,98 @@ test('computeServerOrderPricing rejects hidden products, merged duplicate stock 
       }),
     (err: unknown) => err instanceof PricingValidationError && err.code === 'STORE_CLOSED'
   );
+});
+
+test('evaluateServerCoupon validates caps, 1 EGP floor, schedules, min order, and usage limits', () => {
+  const now = new Date('2026-06-15T12:00:00Z');
+  const pctCoupon: CouponRecord = {
+    id: 'cp-1',
+    code: 'safa10',
+    discountType: 'percentage',
+    discountValue: 15,
+    minOrderAmount: 100,
+    maxDiscountAmount: 40,
+    maxUses: 10,
+    usedCount: 2,
+    startAt: '2026-06-01T00:00:00Z',
+    endAt: '2026-06-30T23:59:59Z',
+    isActive: true,
+  };
+
+  // 15% of 400 = 60, capped at 40
+  const okPct = evaluateServerCoupon({ coupon: pctCoupon, subtotal: 400, now });
+  assert.deepEqual(okPct, { valid: true, couponId: 'cp-1', code: 'SAFA10', discountAmount: 40 });
+
+  // Fixed coupon > subtotal keeps 1 EGP floor
+  const fixedLarge: CouponRecord = {
+    ...pctCoupon,
+    id: 'cp-2',
+    code: 'BIG100',
+    discountType: 'fixed',
+    discountValue: 100,
+    minOrderAmount: 50,
+    maxDiscountAmount: null,
+  };
+  const okFixed = evaluateServerCoupon({ coupon: fixedLarge, subtotal: 80, now });
+  assert.deepEqual(okFixed, { valid: true, couponId: 'cp-2', code: 'BIG100', discountAmount: 79 });
+
+  assert.deepEqual(evaluateServerCoupon({ coupon: pctCoupon, subtotal: 90, now }), {
+    valid: false,
+    reason: 'COUPON_MIN_ORDER_NOT_MET',
+  });
+  assert.deepEqual(evaluateServerCoupon({ coupon: { ...pctCoupon, isActive: false }, subtotal: 200, now }), {
+    valid: false,
+    reason: 'COUPON_INACTIVE',
+  });
+  assert.deepEqual(
+    evaluateServerCoupon({ coupon: { ...pctCoupon, startAt: '2026-07-01T00:00:00Z' }, subtotal: 200, now }),
+    { valid: false, reason: 'COUPON_NOT_STARTED' }
+  );
+  assert.deepEqual(
+    evaluateServerCoupon({ coupon: { ...pctCoupon, endAt: '2026-06-10T00:00:00Z' }, subtotal: 200, now }),
+    { valid: false, reason: 'COUPON_EXPIRED' }
+  );
+  assert.deepEqual(
+    evaluateServerCoupon({ coupon: { ...pctCoupon, maxUses: 5, usedCount: 5 }, subtotal: 200, now }),
+    { valid: false, reason: 'COUPON_USAGE_LIMIT' }
+  );
+});
+
+test('computeServerOrderPricing evaluates freeDeliveryThreshold against originalSubtotal before coupon', () => {
+  const coupon: CouponRecord = {
+    id: 'cp-save50',
+    code: 'SAVE50',
+    discountType: 'fixed',
+    discountValue: 50,
+    minOrderAmount: 200,
+    maxDiscountAmount: null,
+    maxUses: null,
+    usedCount: 0,
+    startAt: '2025-01-01T00:00:00Z',
+    endAt: '2030-01-01T00:00:00Z',
+    isActive: true,
+  };
+
+  // p2 (250) + p1 (80) = 330 >= 300 free delivery threshold, even though after coupon net subtotal is 280!
+  const res = computeServerOrderPricing({
+    requestedItems: [
+      { productId: 'p2', quantity: 1 },
+      { productId: 'p1', quantity: 1 },
+    ],
+    catalogMap: makeCatalog(),
+    promotions: [],
+    settings: baseSettings,
+    lang: 'en',
+    couponCode: 'save50',
+    coupon,
+    now: new Date('2026-06-01T12:00:00Z'),
+  });
+
+  assert.equal(res.originalSubtotal, 330);
+  assert.equal(res.couponCode, 'SAVE50');
+  assert.equal(res.couponDiscount, 50);
+  assert.equal(res.deliveryFee, 0);
+  assert.equal(res.total, 280);
 });
 
 test('isValidEgyptianMobile accepts 010/011/012/015 and rejects invalid formats', () => {

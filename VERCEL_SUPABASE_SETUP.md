@@ -6,10 +6,10 @@
 
 ## الخطوة 1: تجهيز مشروع Supabase (مرة واحدة)
 1. أنشئ مشروعًا جديدًا على [supabase.com](https://supabase.com).
-2. افتح **SQL Editor** في لوحة تحكم Supabase، وانسخ محتوى الملف `supabase/schema.sql` بالكامل واضغط **Run**.
-   - سيتم إنشاء الجداول (`store_settings`, `categories`, `products`, `promotions`, `orders`, `admin_users`, `admin_invitations`, `store_meta`, `audit_logs`)
-   - تفعيل **Row-Level Security (RLS)**
-   - إنشاء دالة الحجز الذري للطلبات `submit_order_atomic`
+2. افتح **SQL Editor** في لوحة تحكم Supabase، وانسخ محتوى الملف `supabase/schema.sql` بالكامل واضغط **Run** (إذا قمت بتشغيله مسبقًا، أعد تشغيله بأمان لأن الأوامر `IF NOT EXISTS` و`CREATE OR REPLACE` محدّثة وتُضيف جدول الكوبونات `coupons` وتحدّث دالة `submit_order_atomic`).
+   - سيتم إنشاء الجداول (`store_settings`, `categories`, `products`, `promotions`, `coupons`, `orders`, `admin_users`, `admin_invitations`, `store_meta`, `audit_logs`)
+   - تفعيل **Row-Level Security (RLS)** (مع منع القراءة المباشرة للطلبات والكوبونات من المتصفح)
+   - إنشاء وتحديث دالة الحجز الذري للطلبات `submit_order_atomic` شاملةً التحقق الذري من الكوبونات واستخدامها
    - إنشاء Bucket الصور `store-assets` تلقائيًا.
 3. فعّل تسجيل الدخول:
    - من **Authentication -> Providers**:

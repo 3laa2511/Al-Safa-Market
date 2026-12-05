@@ -7,6 +7,7 @@ import type {
   AdminUserRecord,
   AuditLogEntry,
   Category,
+  Coupon,
   Order,
   Product,
   Promotion,
@@ -305,6 +306,31 @@ export function mapPromotionRow(row: Record<string, unknown>): Promotion {
   };
 }
 
+export function mapCouponRow(row: Record<string, unknown>): Coupon {
+  return {
+    id: String(row.id),
+    code: String(row.code ?? '').trim().toUpperCase(),
+    descriptionAr: String(row.description_ar ?? ''),
+    descriptionEn: String(row.description_en ?? ''),
+    discountType: row.discount_type === 'fixed' ? 'fixed' : 'percentage',
+    discountValue: Number(row.discount_value ?? 0),
+    minOrderAmount: Number(row.min_order_amount ?? 0),
+    maxDiscountAmount:
+      row.max_discount_amount !== null && row.max_discount_amount !== undefined
+        ? Number(row.max_discount_amount)
+        : null,
+    maxUses:
+      row.max_uses !== null && row.max_uses !== undefined ? Number(row.max_uses) : null,
+    usedCount: Number(row.used_count ?? 0),
+    startAt: String(row.start_at ?? ''),
+    endAt: String(row.end_at ?? ''),
+    isActive: row.is_active !== false,
+    isDemo: Boolean(row.is_demo),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 export function mapOrderRow(row: Record<string, unknown>): Order {
   return {
     id: String(row.id),
@@ -318,6 +344,15 @@ export function mapOrderRow(row: Record<string, unknown>): Order {
     notes: String(row.notes ?? ''),
     items: Array.isArray(row.items) ? (row.items as Order['items']) : [],
     subtotal: Number(row.subtotal ?? 0),
+    originalSubtotal:
+      row.original_subtotal !== null && row.original_subtotal !== undefined
+        ? Number(row.original_subtotal)
+        : Number(row.subtotal ?? 0),
+    couponCode: row.coupon_code ? String(row.coupon_code) : undefined,
+    couponDiscount:
+      row.coupon_discount !== null && row.coupon_discount !== undefined
+        ? Number(row.coupon_discount)
+        : 0,
     deliveryFee: Number(row.delivery_fee ?? 0),
     total: Number(row.total ?? 0),
     pricingSource: row.pricing_source === 'client' ? 'client' : 'server',

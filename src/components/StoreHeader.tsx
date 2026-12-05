@@ -1,8 +1,9 @@
 import React from 'react';
-import { LayoutDashboard, Search, ShoppingBag, X } from 'lucide-react';
+import { LayoutDashboard, PackageSearch, Search, ShoppingBag, X } from 'lucide-react';
 import { usePreferences } from '../contexts/PreferencesContext';
 import type { StoreSettings } from '../types/market';
-import { formatCurrency, getLocalizedStoreSetting } from '../utils/marketLogic';
+import { getLocalizedStoreSetting } from '../utils/marketLogic';
+import { PWAInstallButton } from './PWAInstallButton';
 import { ThemeLanguageControls } from './ThemeLanguageControls';
 
 interface StoreHeaderProps {
@@ -12,6 +13,7 @@ interface StoreHeaderProps {
   searchQuery: string;
   onSearchChange: (value: string) => void;
   onOpenCart: () => void;
+  onOpenTracking: () => void;
   onNavigateSection: (sectionId: string) => void;
   onGoToAdmin: () => void;
   promoDismissed: boolean;
@@ -21,10 +23,10 @@ interface StoreHeaderProps {
 export const StoreHeader: React.FC<StoreHeaderProps> = ({
   settings,
   cartCount,
-  cartSubtotal,
   searchQuery,
   onSearchChange,
   onOpenCart,
+  onOpenTracking,
   onNavigateSection,
   onGoToAdmin,
   promoDismissed,
@@ -160,6 +162,20 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
             </div>
 
             <ThemeLanguageControls compact />
+
+            <PWAInstallButton />
+
+            <button
+              type="button"
+              data-testid="header-track-order-btn"
+              onClick={onOpenTracking}
+              aria-label={t.nav.trackOrder}
+              title={t.nav.trackOrder}
+              className="h-9 sm:h-10 px-2 sm:px-3 rounded-xl border border-black/10 dark:border-white/15 bg-[#F6F7F4] dark:bg-[#1C222B] text-[#14171A] dark:text-[#F4F5F7] hover:border-[#F97316] text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <PackageSearch className="w-4 h-4 shrink-0 text-[#F97316]" />
+              <span className="hidden xl:inline">{t.nav.trackOrder}</span>
+            </button>
 
             <button
               type="button"

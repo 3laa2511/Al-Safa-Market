@@ -1,6 +1,7 @@
 import type {
   AdminPermissionKey,
   AdminUserRecord,
+  AppliedCouponPreview,
   CartItem,
   Category,
   CheckoutFormInput,
@@ -316,11 +317,46 @@ export function formatDateTime(value: unknown, lang: Language = 'ar'): string {
   return '—';
 }
 
+export function computeClientCouponDiscount(
+  subtotal: number,
+  coupon?: Pick<
+    AppliedCouponPreview,
+    'valid' | 'discountType' | 'discountValue' | 'minOrderAmount' | 'maxDiscountAmount'
+  > | null
+): number {
+  if (!coupon || !coupon.valid) return 0;
+  const cleanSubtotal = roundMoney(Math.max(0, subtotal));
+  if (cleanSubtotal <= 0 || cleanSubtotal < Math.max(0, Number(coupon.minOrderAmount) || 0)) {
+    return 0;
+  }
+  const subtotalPiasters = Math.round(cleanSubtotal * 100);
+  let discountPiasters = 0;
+  if (coupon.discountType === 'percentage') {
+    const pct = Math.min(95, Math.max(0, Number(coupon.discountValue) || 0));
+    discountPiasters = Math.round((subtotalPiasters * pct) / 100);
+    if (
+      typeof coupon.maxDiscountAmount === 'number' &&
+      Number.isFinite(coupon.maxDiscountAmount) &&
+      coupon.maxDiscountAmount > 0
+    ) {
+      discountPiasters = Math.min(discountPiasters, Math.round(coupon.maxDiscountAmount * 100));
+    }
+  } else {
+    discountPiasters = Math.round(Math.max(0, Number(coupon.discountValue) || 0) * 100);
+  }
+  const clampedPiasters = Math.min(discountPiasters, Math.max(0, subtotalPiasters - 100));
+  return roundMoney(clampedPiasters / 100);
+}
+
 export function calculateCartTotals(
   items: CartItem[],
-  settings: Pick<StoreSettings, 'deliveryFee' | 'minimumOrder' | 'freeDeliveryThreshold'>
+  settings: Pick<StoreSettings, 'deliveryFee' | 'minimumOrder' | 'freeDeliveryThreshold'>,
+  appliedCoupon?: AppliedCouponPreview | null
 ): {
   itemCount: number;
+  originalSubtotal: number;
+  couponCode: string;
+  couponDiscount: number;
   subtotal: number;
   deliveryFee: number;
   total: number;
@@ -340,6 +376,11 @@ export function calculateCartTotals(
     }, 0)
   );
 
+  const couponDiscount = items.length > 0 ? computeClientCouponDiscount(subtotal, appliedCoupon) : 0;
+  const couponCode = couponDiscount > 0 && appliedCoupon?.code ? appliedCoupon.code : '';
+  const discountedSubtotal =
+    items.length > 0 && couponDiscount > 0 ? Math.max(1, roundMoney(subtotal - couponDiscount)) : subtotal;
+
   const threshold = Math.max(0, Number(settings.freeDeliveryThreshold) || 0);
   const freeDeliveryApplied = items.length > 0 && threshold > 0 && subtotal >= threshold;
   const amountRemainingForFreeDelivery =
@@ -347,13 +388,16 @@ export function calculateCartTotals(
 
   const baseFee = roundMoney(Math.max(0, Number(settings.deliveryFee) || 0));
   const deliveryFee = items.length === 0 ? 0 : freeDeliveryApplied ? 0 : baseFee;
-  const total = roundMoney(subtotal + deliveryFee);
+  const total = roundMoney(discountedSubtotal + deliveryFee);
   const minimumOrder = Math.max(0, Number(settings.minimumOrder) || 0);
   const meetsMinimumOrder = subtotal >= minimumOrder;
   const amountRemainingForMinimum = meetsMinimumOrder ? 0 : roundMoney(minimumOrder - subtotal);
 
   return {
     itemCount,
+    originalSubtotal: subtotal,
+    couponCode,
+    couponDiscount,
     subtotal,
     deliveryFee,
     total,
@@ -554,12 +598,15 @@ export function buildWhatsAppOrderMessage(
     | 'notes'
     | 'items'
     | 'subtotal'
+    | 'couponCode'
+    | 'couponDiscount'
     | 'deliveryFee'
     | 'total'
   >,
   storeName: string,
   lang: Language = 'ar'
 ): string {
+  const discountVal = Number(order.couponDiscount || 0);
   if (lang === 'en') {
     const lines: string[] = [
       `New Order from *${storeName}*`,
@@ -590,6 +637,11 @@ export function buildWhatsAppOrderMessage(
     lines.push(
       `━━━━━━━━━━━━━━`,
       `Subtotal: ${formatCurrency(order.subtotal, 'en')}`,
+      ...(discountVal > 0
+        ? [
+            `Coupon (${order.couponCode || 'PROMO'}): -${formatCurrency(discountVal, 'en')}`,
+          ]
+        : []),
       `Delivery Fee: ${order.deliveryFee === 0 ? 'FREE' : formatCurrency(order.deliveryFee, 'en')}`,
       `*Total Due: ${formatCurrency(order.total, 'en')}*`,
       `Payment Method: Cash on Delivery`
@@ -630,6 +682,9 @@ export function buildWhatsAppOrderMessage(
   lines.push(
     `━━━━━━━━━━━━━━`,
     `المجموع الفرعي: ${formatCurrency(order.subtotal, 'ar')}`,
+    ...(discountVal > 0
+      ? [`خصم الكوبون (${order.couponCode || 'كوبون'}): -${formatCurrency(discountVal, 'ar')}`]
+      : []),
     `رسوم التوصيل: ${order.deliveryFee === 0 ? 'مجاني' : formatCurrency(order.deliveryFee, 'ar')}`,
     `*الإجمالي النهائي: ${formatCurrency(order.total, 'ar')}*`,
     `طريقة الدفع: الدفع نقدًا عند الاستلام`
@@ -869,6 +924,26 @@ export function resolveOrderSubmitError(err: unknown, lang: Language = 'ar'): st
   }
   if (combined.includes('NO_VALID_ITEMS') || combined.includes('INVALID_CART_SIZE')) {
     return TRANSLATIONS[lang].checkout.validation.emptyCart;
+  }
+  if (combined.includes('COUPON_NOT_FOUND')) {
+    return TRANSLATIONS[lang].coupons.errors.COUPON_NOT_FOUND;
+  }
+  if (combined.includes('COUPON_INACTIVE')) {
+    return TRANSLATIONS[lang].coupons.errors.COUPON_INACTIVE;
+  }
+  if (combined.includes('COUPON_NOT_STARTED')) {
+    return TRANSLATIONS[lang].coupons.errors.COUPON_NOT_STARTED;
+  }
+  if (combined.includes('COUPON_EXPIRED')) {
+    return TRANSLATIONS[lang].coupons.errors.COUPON_EXPIRED;
+  }
+  if (combined.includes('COUPON_USAGE_LIMIT') || combined.includes('COUPON_UNAVAILABLE')) {
+    return TRANSLATIONS[lang].coupons.errors.COUPON_USAGE_LIMIT;
+  }
+  if (combined.includes('COUPON_MIN_ORDER_NOT_MET')) {
+    return lang === 'en'
+      ? 'Order subtotal does not meet the applied coupon minimum.'
+      : 'إجمالي الطلب أقل من الحد الأدنى المطلوب لتفعيل الكوبون.';
   }
   if (combined.includes('INSUFFICIENT_STOCK') || combined.includes('OUT_OF_STOCK')) {
     return lang === 'en'

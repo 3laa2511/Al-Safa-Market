@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -6,11 +6,18 @@ import {
   ExternalLink,
   MessageCircle,
   ShieldCheck,
+  Tag,
   X,
 } from 'lucide-react';
 import { usePreferences } from '../contexts/PreferencesContext';
 import { interpolate } from '../i18n/translations';
-import type { CartItem, CheckoutFormInput, Order, StoreSettings } from '../types/market';
+import type {
+  AppliedCouponPreview,
+  CartItem,
+  CheckoutFormInput,
+  Order,
+  StoreSettings,
+} from '../types/market';
 import {
   calculateCartTotals,
   formatCurrency,
@@ -21,12 +28,16 @@ import {
   validateCheckoutInput,
 } from '../utils/marketLogic';
 import { executeCheckoutSubmission } from '../utils/checkoutFlow';
-import { submitOrderToServer } from '../services/storeService';
+import { saveLocalOrderReceipt } from '../utils/orderHistory';
+import { submitOrderToServer, validateCouponCodePreview } from '../services/storeService';
 
 interface CheckoutModalProps {
   isOpen: boolean;
   items: CartItem[];
   settings: StoreSettings;
+  appliedCoupon?: AppliedCouponPreview | null;
+  onApplyCoupon?: (coupon: AppliedCouponPreview) => void;
+  onRemoveCoupon?: () => void;
   onClose: () => void;
   onOrderSuccessClearCart: () => void;
 }
@@ -53,10 +64,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   isOpen,
   items,
   settings,
+  appliedCoupon = null,
+  onApplyCoupon,
+  onRemoveCoupon,
   onClose,
   onOrderSuccessClearCart,
 }) => {
-  const { lang, t } = usePreferences();
+  const { lang, dir, t } = usePreferences();
   const [form, setForm] = useState<CheckoutFormInput>({
     customerName: '',
     customerPhone: '',
@@ -71,21 +85,75 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [completed, setCompleted] = useState<CompletedOrderState | null>(null);
   const [copied, setCopied] = useState(false);
+  const [couponInput, setCouponInput] = useState('');
+  const [couponLoading, setCouponLoading] = useState(false);
+  const [couponError, setCouponError] = useState<string | null>(null);
   const idempotencyStateRef = useRef<{ signature: string; key: string } | null>(null);
 
   const cartSignature = useMemo(
     () =>
-      items
+      `${items
         .map((i) => `${i.productId}:${i.quantity}`)
         .sort()
-        .join('|'),
-    [items]
+        .join('|')}::${appliedCoupon?.valid ? appliedCoupon.code : ''}`,
+    [items, appliedCoupon]
   );
+
+  useEffect(() => {
+    setForm((prev) => {
+      if (
+        prev.deliveryArea &&
+        settings.deliveryAreas.includes(prev.deliveryArea)
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        deliveryArea: settings.deliveryAreas[0] || '',
+      };
+    });
+  }, [settings.deliveryAreas]);
 
   if (!isOpen) return null;
 
-  const totals = calculateCartTotals(items, settings);
+  const totals = calculateCartTotals(items, settings, appliedCoupon);
+  const belowCouponMin =
+    Boolean(appliedCoupon?.valid) &&
+    totals.subtotal < Math.max(0, Number(appliedCoupon?.minOrderAmount) || 0);
   const activeStoreName = lang === 'en' ? settings.storeNameEn : settings.storeNameAr;
+
+  const handleApplyCouponInModal = async () => {
+    const code = couponInput.trim().toUpperCase();
+    if (!code || couponLoading) return;
+    setCouponLoading(true);
+    setCouponError(null);
+    try {
+      const preview = await validateCouponCodePreview(code, totals.subtotal);
+      if (preview.valid) {
+        onApplyCoupon?.(preview);
+        setCouponInput('');
+        setCouponError(null);
+      } else if (preview.reason === 'COUPON_MIN_ORDER_NOT_MET') {
+        setCouponError(
+          interpolate(t.coupons.errors.COUPON_MIN_ORDER_NOT_MET, {
+            min: formatCurrency(Number(preview.minOrderAmount || 0), lang),
+          })
+        );
+      } else {
+        const key = preview.reason as keyof typeof t.coupons.errors;
+        setCouponError(t.coupons.errors[key] || t.coupons.errors.GENERIC);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('RATE_LIMITED')) {
+        setCouponError(t.coupons.errors.RATE_LIMITED);
+      } else {
+        setCouponError(t.coupons.errors.GENERIC);
+      }
+    } finally {
+      setCouponLoading(false);
+    }
+  };
 
   const handleFieldChange = (field: keyof CheckoutFormInput, value: string) => {
     setForm((prev) => ({ ...prev, [field]: value }));
@@ -103,7 +171,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     if (isSubmitting) return;
 
     const effectiveArea = form.deliveryArea || settings.deliveryAreas[0] || '';
-    const candidateInput: CheckoutFormInput = { ...form, deliveryArea: effectiveArea };
+    const candidateInput: CheckoutFormInput = {
+      ...form,
+      deliveryArea: effectiveArea,
+      couponCode: totals.couponCode || undefined,
+    };
     const validation = validateCheckoutInput(candidateInput, items, settings, lang);
 
     if (!validation.valid) {
@@ -148,6 +220,21 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         },
       });
 
+      saveLocalOrderReceipt({
+        orderNumber: completedResult.order.orderNumber,
+        customerPhone: completedResult.order.customerPhone,
+        status: 'new',
+        statusHistory: completedResult.order.statusHistory,
+        deliveryArea: completedResult.order.deliveryArea,
+        items: completedResult.order.items,
+        subtotal: completedResult.order.subtotal,
+        couponCode: completedResult.order.couponCode,
+        couponDiscount: completedResult.order.couponDiscount,
+        deliveryFee: completedResult.order.deliveryFee,
+        total: completedResult.order.total,
+        createdAt: new Date().toISOString(),
+      });
+
       idempotencyStateRef.current = null;
       setCompleted(completedResult);
       onOrderSuccessClearCart();
@@ -190,7 +277,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/70 flex items-end sm:items-center justify-center p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="checkout-modal-title"
@@ -299,6 +386,17 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     {completed.order.deliveryArea} — {completed.order.deliveryAddress}
                   </span>
                 </div>
+                {Number(completed.order.couponDiscount || 0) > 0 && (
+                  <div className="flex justify-between gap-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                    <span>
+                      {t.coupons.discountLabel}
+                      {completed.order.couponCode ? ` (${completed.order.couponCode})` : ''}:
+                    </span>
+                    <span className="font-tabular">
+                      -{formatCurrency(Number(completed.order.couponDiscount), lang)}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between pt-2 border-t border-black/10 dark:border-white/10 font-bold text-base">
                   <span>
                     {t.cart.finalTotal} ({t.common.cashOnDelivery}):
@@ -483,6 +581,74 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     })}
                   </ul>
 
+                  {onApplyCoupon && (
+                    <div className="pt-3 border-b border-black/10 dark:border-white/10 pb-3 space-y-1.5">
+                      {appliedCoupon && appliedCoupon.valid ? (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span
+                              className={`inline-flex items-center gap-1 font-bold ${
+                                belowCouponMin
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-emerald-600 dark:text-emerald-400'
+                              }`}
+                            >
+                              <Tag className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                {interpolate(t.coupons.appliedBadge, { code: appliedCoupon.code })}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onRemoveCoupon?.();
+                                setCouponError(null);
+                              }}
+                              className="text-xs font-bold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                            >
+                              {t.coupons.removeBtn}
+                            </button>
+                          </div>
+                          {belowCouponMin && (
+                            <p className="text-[11px] text-amber-600 dark:text-amber-400 font-medium">
+                              {interpolate(t.coupons.errors.COUPON_MIN_ORDER_NOT_MET, {
+                                min: formatCurrency(appliedCoupon.minOrderAmount, lang),
+                              })}
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-1">
+                          <div className="flex gap-1.5">
+                            <input
+                              type="text"
+                              dir={couponInput ? 'ltr' : dir}
+                              value={couponInput}
+                              onChange={(e) => {
+                                setCouponInput(e.target.value.toUpperCase());
+                                if (couponError) setCouponError(null);
+                              }}
+                              placeholder={t.coupons.inputPlaceholder}
+                              className={`flex-1 h-9 px-2.5 rounded-lg bg-white dark:bg-[#14181E] border border-black/15 dark:border-white/15 text-xs ${couponInput ? 'font-mono-num text-left' : 'text-start'} focus:outline-none focus:border-[#F97316]`}
+                            />
+                            <button
+                              type="button"
+                              disabled={!couponInput.trim() || couponLoading}
+                              onClick={handleApplyCouponInModal}
+                              className="h-9 px-3 rounded-lg text-white text-xs font-bold disabled:opacity-50 cursor-pointer shrink-0"
+                              style={{ backgroundColor: settings.primaryColor }}
+                            >
+                              {couponLoading ? t.coupons.applyingBtn : t.coupons.applyBtn}
+                            </button>
+                          </div>
+                          {couponError && (
+                            <p className="text-[11px] text-red-500 font-semibold">{couponError}</p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="pt-3 space-y-1.5 text-sm">
                     <div className="flex justify-between text-[#687078] dark:text-[#9CA3AF]">
                       <span>{t.cart.subtotal}</span>
@@ -490,6 +656,16 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                         {formatCurrency(totals.subtotal, lang)}
                       </span>
                     </div>
+                    {totals.couponDiscount > 0 && (
+                      <div className="flex justify-between text-emerald-600 dark:text-emerald-400 font-semibold">
+                        <span>
+                          {t.coupons.discountLabel} ({totals.couponCode})
+                        </span>
+                        <span className="font-tabular">
+                          -{formatCurrency(totals.couponDiscount, lang)}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between text-[#687078] dark:text-[#9CA3AF]">
                       <span>{t.cart.deliveryFee}</span>
                       <span className="font-tabular text-[#14171A] dark:text-[#F4F5F7]">
