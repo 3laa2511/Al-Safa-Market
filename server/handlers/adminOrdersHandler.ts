@@ -1,8 +1,8 @@
-import type { OrderStatus } from '../../src/types/market';
-import { verifyAdminRequest } from '../authMiddleware';
-import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
-import { isValidDocId } from '../rbacLogic';
-import { getSupabaseAdmin, writeAuditLog } from '../supabaseAdmin';
+import type { OrderStatus } from '../../src/types/market.js';
+import { verifyAdminRequest } from '../authMiddleware.js';
+import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes.js';
+import { isValidDocId } from '../rbacLogic.js';
+import { getSupabaseAdmin, writeAuditLog } from '../supabaseAdmin.js';
 
 const VALID_STATUSES: OrderStatus[] = [
   'new',
