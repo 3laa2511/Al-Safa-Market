@@ -1,7 +1,7 @@
-import { verifyAdminRequest, type AuthenticatedAdmin } from '../authMiddleware';
-import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
-import type { AdminPermissionKey } from '../rbacLogic';
-import { getSupabaseAdmin } from '../supabaseAdmin';
+import { verifyAdminRequest, type AuthenticatedAdmin } from '../authMiddleware.js';
+import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes.js';
+import type { AdminPermissionKey } from '../rbacLogic.js';
+import { getSupabaseAdmin } from '../supabaseAdmin.js';
 
 const BUCKET_NAME = 'store-assets';
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
