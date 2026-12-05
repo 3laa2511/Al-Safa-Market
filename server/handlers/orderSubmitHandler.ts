@@ -1,4 +1,4 @@
-import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
+import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes.js';
 import {
   computeServerOrderPricing,
   generateServerOrderNumber,
@@ -10,9 +10,9 @@ import {
   type CouponRecord,
   type OrderPricingSettings,
   type PromotionRecord,
-} from '../pricing';
-import { isValidDocId } from '../rbacLogic';
-import { getSupabaseAdmin, makeSafeId } from '../supabaseAdmin';
+} from '../pricing.js';
+import { isValidDocId } from '../rbacLogic.js';
+import { getSupabaseAdmin, makeSafeId } from '../supabaseAdmin.js';
 
 export interface SubmitOrderInputPayload {
   idempotencyKey: string;
