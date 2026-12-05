@@ -4,9 +4,9 @@ import {
   DEMO_COUPONS,
   DEMO_PRODUCTS,
   DEMO_PROMOTIONS,
-} from '../../src/constants/defaults';
-import { getClientIp, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
-import { evaluateServerCoupon, normalizeCouponCode, type CouponRecord } from '../pricing';
+} from '../../src/constants/defaults.js';
+import { getClientIp, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes.js';
+import { evaluateServerCoupon, normalizeCouponCode, type CouponRecord } from '../pricing.js';
 import {
   getSupabaseAdmin,
   isSupabaseServerConfigured,
@@ -15,7 +15,7 @@ import {
   mapProductRow,
   mapPromotionRow,
   mapStoreSettingsRow,
-} from '../supabaseAdmin';
+} from '../supabaseAdmin.js';
 
 const couponRateLimiter = new Map<string, number[]>();
 
