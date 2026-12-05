@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { ApiError, getHeader, type ApiRequest } from './httpTypes';
+import { ApiError, getHeader, type ApiRequest } from './httpTypes.js';
 import {
   evaluateInvitationAcceptance,
   evaluateOwnerBootstrap,
@@ -10,8 +10,8 @@ import {
   type AdminPermissionKey,
   type AdminPermissions,
   type AdminRole,
-} from './rbacLogic';
-import { getSupabaseAdmin, writeAuditLog } from './supabaseAdmin';
+} from './rbacLogic.js';
+import { getSupabaseAdmin, writeAuditLog } from './supabaseAdmin.js';
 
 export interface AuthenticatedAdmin {
   uid: string;
