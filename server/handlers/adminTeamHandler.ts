@@ -1,5 +1,5 @@
-import { verifyAdminRequest } from '../authMiddleware';
-import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
+import { verifyAdminRequest } from '../authMiddleware.js';
+import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes.js';
 import {
   INVITE_TTL_MS,
   isValidDelegatedRole,
@@ -7,8 +7,8 @@ import {
   sanitizeAdminPermissions,
   validateRevokeInput,
   validateRoleUpdateInput,
-} from '../rbacLogic';
-import { getSupabaseAdmin, makeSafeId, writeAuditLog } from '../supabaseAdmin';
+} from '../rbacLogic.js';
+import { getSupabaseAdmin, makeSafeId, writeAuditLog } from '../supabaseAdmin.js';
 
 export async function handleAdminTeam(req: ApiRequest, res: ApiResponse): Promise<void> {
   if (!['POST', 'PATCH', 'DELETE'].includes(req.method || '')) {
