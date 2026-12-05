@@ -1,5 +1,5 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { DEFAULT_STORE_SETTINGS } from '../src/constants/defaults';
+import { DEFAULT_STORE_SETTINGS } from '../src/constants/defaults.js';
 import type {
   AdminInvitationRecord,
   AdminPermissions,
@@ -13,8 +13,8 @@ import type {
   Promotion,
   StoreSettings,
 } from '../src/types/market';
-import { ApiError } from './httpTypes';
-import { sanitizeAdminPermissions } from './rbacLogic';
+import { ApiError } from './httpTypes.js';
+import { sanitizeAdminPermissions } from './rbacLogic.js';
 
 let cachedAdminClient: SupabaseClient | null = null;
 let cachedKeySignature = '';

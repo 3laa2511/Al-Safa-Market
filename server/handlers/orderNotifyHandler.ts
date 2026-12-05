@@ -1,18 +1,18 @@
 import nodemailer from 'nodemailer';
-import { verifyAdminRequest } from '../authMiddleware';
+import { verifyAdminRequest } from '../authMiddleware.js';
 import {
   getClientIp,
   getHeader,
   sendApiError,
   type ApiRequest,
   type ApiResponse,
-} from '../httpTypes';
+} from '../httpTypes.js';
 import {
   isAllowedNotifyOrigin,
   OrderNotifyRateLimiter,
   validateOrderNotifyPayload,
-} from '../orderNotifyGuard';
-import { getPrimaryOwnerEmail } from '../rbacLogic';
+} from '../orderNotifyGuard.js';
+import { getPrimaryOwnerEmail } from '../rbacLogic.js';
 
 const orderNotifyLimiter = new OrderNotifyRateLimiter();
 

@@ -1,5 +1,5 @@
-import { getQueryParam, type ApiRequest, type ApiResponse } from '../httpTypes';
-import { getSupabaseAdmin, isSupabaseServerConfigured } from '../supabaseAdmin';
+import { getQueryParam, type ApiRequest, type ApiResponse } from '../httpTypes.js';
+import { getSupabaseAdmin, isSupabaseServerConfigured } from '../supabaseAdmin.js';
 
 export async function handleHealth(req: ApiRequest, res: ApiResponse): Promise<void> {
   const supabaseServerConfigured = isSupabaseServerConfigured();

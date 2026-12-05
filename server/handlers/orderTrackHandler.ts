@@ -1,7 +1,7 @@
-import type { OrderItemSnapshot, OrderStatus, TrackedOrderView } from '../../src/types/market';
-import { ApiError, getClientIp, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
-import { isValidEgyptianMobile, normalizeEgyptianMobile } from '../pricing';
-import { getSupabaseAdmin, isSupabaseServerConfigured } from '../supabaseAdmin';
+import type { OrderItemSnapshot, OrderStatus, TrackedOrderView } from '../../src/types/market.js';
+import { ApiError, getClientIp, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes.js';
+import { isValidEgyptianMobile, normalizeEgyptianMobile } from '../pricing.js';
+import { getSupabaseAdmin, isSupabaseServerConfigured } from '../supabaseAdmin.js';
 
 const ORDER_NUMBER_REGEX = /^SF-\d{6}-\d{4}$/;
 

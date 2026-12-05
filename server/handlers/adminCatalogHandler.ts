@@ -4,19 +4,19 @@ import {
   DEMO_COUPONS,
   DEMO_PRODUCTS,
   DEMO_PROMOTIONS,
-} from '../../src/constants/defaults';
-import type { Category, Coupon, Product, Promotion, StoreSettings } from '../../src/types/market';
-import { verifyAdminRequest, type AuthenticatedAdmin } from '../authMiddleware';
-import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
-import { normalizeCouponCode } from '../pricing';
-import { isValidDocId } from '../rbacLogic';
+} from '../../src/constants/defaults.js';
+import type { Category, Coupon, Product, Promotion, StoreSettings } from '../../src/types/market.js';
+import { verifyAdminRequest, type AuthenticatedAdmin } from '../authMiddleware.js';
+import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes.js';
+import { normalizeCouponCode } from '../pricing.js';
+import { isValidDocId } from '../rbacLogic.js';
 import {
   getSupabaseAdmin,
   makeSafeId,
   mapStoreSettingsRow,
   toStoreSettingsDbRow,
   writeAuditLog,
-} from '../supabaseAdmin';
+} from '../supabaseAdmin.js';
 
 const APPEARANCE_KEYS = [
   'primary_color',

@@ -1,5 +1,5 @@
-import { verifyAdminRequest } from '../authMiddleware';
-import { getQueryParam, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
+import { verifyAdminRequest } from '../authMiddleware.js';
+import { getQueryParam, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes.js';
 import {
   getSupabaseAdmin,
   mapAdminInvitationRow,
@@ -11,7 +11,7 @@ import {
   mapProductRow,
   mapPromotionRow,
   mapStoreSettingsRow,
-} from '../supabaseAdmin';
+} from '../supabaseAdmin.js';
 
 export async function handleAdminSession(req: ApiRequest, res: ApiResponse): Promise<void> {
   if (req.method !== 'GET') {
