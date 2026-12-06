@@ -1,0 +1,658 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { PGlite } from '@electric-sql/pglite';
+
+const ROOT_DIR = path.resolve(import.meta.dirname, '..');
+const LEGACY_SCHEMA_SQL = fs
+  .readFileSync(path.join(ROOT_DIR, 'supabase/schema.sql'), 'utf8')
+  .replace(/CREATE EXTENSION IF NOT EXISTS pgcrypto;\s*/g, '');
+const MIGRATION_001 = fs.readFileSync(
+  path.join(ROOT_DIR, 'supabase/migrations/001_wholesale_foundation.sql'),
+  'utf8'
+);
+const MIGRATION_002 = fs.readFileSync(
+  path.join(ROOT_DIR, 'supabase/migrations/002_wholesale_rpcs.sql'),
+  'utf8'
+);
+const MIGRATION_003 = fs.readFileSync(
+  path.join(ROOT_DIR, 'supabase/migrations/003_wholesale_rls_and_grants.sql'),
+  'utf8'
+);
+const ROLLBACK_999 = fs.readFileSync(
+  path.join(ROOT_DIR, 'supabase/migrations/999_rollback_wholesale_additive.sql'),
+  'utf8'
+);
+
+async function createBootstrappedPg(): Promise<PGlite> {
+  const db = new PGlite();
+
+  // Bootstrap minimal Supabase environment stubs (auth, storage, roles, publication)
+  // so production SQL files execute verbatim in local PostgreSQL.
+  await db.exec(`
+    CREATE SCHEMA IF NOT EXISTS auth;
+    CREATE SCHEMA IF NOT EXISTS storage;
+
+    CREATE OR REPLACE FUNCTION auth.uid()
+    RETURNS uuid
+    LANGUAGE sql
+    STABLE
+    AS $$
+      SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+    $$;
+
+    CREATE TABLE IF NOT EXISTS storage.buckets (
+      id text PRIMARY KEY,
+      name text NOT NULL,
+      public boolean NOT NULL DEFAULT false,
+      file_size_limit bigint,
+      allowed_mime_types text[]
+    );
+
+    CREATE TABLE IF NOT EXISTS storage.objects (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      bucket_id text,
+      name text
+    );
+
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+        CREATE ROLE anon NOLOGIN;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+        CREATE ROLE authenticated NOLOGIN;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+        CREATE ROLE service_role NOLOGIN BYPASSRLS;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+        CREATE PUBLICATION supabase_realtime;
+      END IF;
+    END $$;
+
+    GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+    GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+  `);
+
+  return db;
+}
+
+async function seedLegacyProductionSnapshot(db: PGlite) {
+  await db.exec(`
+    INSERT INTO public.store_settings (
+      id, store_name_ar, store_name_en, delivery_fee, free_delivery_threshold, minimum_order, is_open
+    ) VALUES (
+      'main', 'الصفا ماركت', 'Al Safa Market', 25.50, 500.00, 100.00, true
+    );
+
+    INSERT INTO public.categories (id, name, name_ar, name_en, sort_order)
+    VALUES
+      ('cat-oil', 'زيوت', 'زيوت وسمن', 'Oils & Ghee', 1),
+      ('cat-dry', 'بقوليات', 'أرز ومكرونة', 'Dry Goods', 2);
+
+    INSERT INTO public.products (
+      id, name, name_ar, name_en, category_id, price, unit, stock_quantity, track_stock, is_active, is_available
+    ) VALUES
+      ('prod-tea', 'شاي فاخر', 'شاي فاخر 250 جم', 'Premium Tea 250g', 'cat-dry', 120.00, 'عبوة', 0, true, true, true),
+      ('prod-sugar', 'سكر أبيض', 'سكر أبيض 1 كجم', 'White Sugar 1kg', 'cat-dry', 10.00, 'كيس', 50, true, true, true),
+      ('prod-oil', 'زيت ذرة', 'زيت ذرة 1 لتر', 'Corn Oil 1L', 'cat-oil', 85.00, 'زجاجة', 40, true, true, true);
+
+    INSERT INTO public.orders (
+      id, order_number, customer_name, customer_phone, delivery_area, delivery_address,
+      items, subtotal, delivery_fee, total, pricing_source, idempotency_key, status
+    ) VALUES (
+      'ord-legacy-1', 'SF-260101-1001', 'أحمد محمود', '01012345678', 'الحي الأول', 'شارع النصر 12',
+      '[{"productId":"prod-oil","quantity":2,"unitPrice":85,"lineTotal":170}]'::jsonb,
+      170.00, 25.50, 195.50, 'server', 'legacy-idem-1', 'delivered'
+    );
+
+    INSERT INTO public.store_meta (id, primary_owner_uid, primary_owner_email)
+    VALUES ('owner_lock', '11111111-1111-4111-8111-111111111111', 'alaa.moagaza2016@gmail.com');
+
+    INSERT INTO public.admin_users (uid, email, display_name, role, status)
+    VALUES
+      ('11111111-1111-4111-8111-111111111111', 'alaa.moagaza2016@gmail.com', 'Owner', 'OWNER', 'active'),
+      ('22222222-2222-4222-8222-222222222222', 'cat@example.com', 'Legacy Cat', 'CATALOG_EDITOR', 'active'),
+      ('33333333-3333-4333-8333-333333333333', 'ord@example.com', 'Legacy Ord', 'ORDER_MANAGER', 'active');
+
+    INSERT INTO public.audit_logs (id, actor_uid, actor_email, actor_role, action, target_type, target_id, summary)
+    VALUES ('aud-legacy-1', '11111111-1111-4111-8111-111111111111', 'alaa.moagaza2016@gmail.com', 'OWNER', 'OWNER_LOCK_INIT', 'store_meta', 'owner_lock', 'Legacy lock');
+  `);
+}
+
+describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS (PGlite)', () => {
+  let db: PGlite;
+
+  const UID_OWNER = '11111111-1111-4111-8111-111111111111';
+  const UID_MANAGER = '44444444-4444-4444-8444-444444444444';
+  const UID_SALES = '55555555-5555-4555-8555-555555555555';
+  const UID_WAREHOUSE = '66666666-6666-4666-8666-666666666666';
+  const UID_ACCOUNTANT = '77777777-7777-4777-8777-777777777777';
+  const UID_DRIVER_1 = '88888888-8888-4888-8888-888888888881';
+  const UID_DRIVER_2 = '88888888-8888-4888-8888-888888888882';
+
+  before(async () => {
+    db = await createBootstrappedPg();
+    await db.exec(LEGACY_SCHEMA_SQL);
+    await seedLegacyProductionSnapshot(db);
+    await db.exec(MIGRATION_001);
+    await db.exec(MIGRATION_002);
+    await db.exec(MIGRATION_003);
+
+    // Seed wholesale ERP staff & drivers
+    await db.exec(`
+      INSERT INTO public.admin_users (uid, email, display_name, role, status) VALUES
+        ('${UID_MANAGER}', 'manager@example.com', 'Manager', 'MANAGER', 'active'),
+        ('${UID_SALES}', 'sales@example.com', 'Sales Rep', 'SALES_EMPLOYEE', 'active'),
+        ('${UID_WAREHOUSE}', 'warehouse@example.com', 'Warehouse', 'WAREHOUSE_EMPLOYEE', 'active'),
+        ('${UID_ACCOUNTANT}', 'accountant@example.com', 'Accountant', 'ACCOUNTANT', 'active'),
+        ('${UID_DRIVER_1}', 'driver1@example.com', 'Driver One', 'DRIVER', 'active'),
+        ('${UID_DRIVER_2}', 'driver2@example.com', 'Driver Two', 'DRIVER', 'active');
+
+      INSERT INTO public.drivers (id, user_uid, full_name, phone, vehicle_info) VALUES
+        ('drv-1', '${UID_DRIVER_1}', 'سائق ١ - كريم', '01011112221', 'نقل 123'),
+        ('drv-2', '${UID_DRIVER_2}', 'سائق ٢ - طارق', '01011112222', 'نقل 456');
+
+      -- Add carton unit (1 carton = 12 pieces) for prod-tea
+      INSERT INTO public.product_units (
+        id, product_id, unit_name, unit_name_en, conversion_factor, selling_price_piasters, is_default, is_active
+      ) VALUES (
+        'pu-tea-carton', 'prod-tea', 'كرتونة (12 عبوة)', 'Carton (12 pcs)', 12, 13000, false, true
+      );
+    `);
+  });
+
+  after(async () => {
+    await db.close();
+  });
+
+  it('Deliverable 10: preserves 100% of legacy rows and backfills integer piasters & product units safely', async () => {
+    const settingsRes = await db.query<{
+      store_name_ar: string;
+      delivery_fee: string;
+      delivery_fee_piasters: string;
+      business_name_ar: string;
+    }>(`SELECT store_name_ar, delivery_fee::text, delivery_fee_piasters::text, business_name_ar FROM public.store_settings WHERE id = 'main'`);
+    assert.equal(settingsRes.rows[0].store_name_ar, 'الصفا ماركت');
+    assert.equal(settingsRes.rows[0].delivery_fee, '25.50');
+    assert.equal(settingsRes.rows[0].delivery_fee_piasters, '2550');
+    assert.equal(settingsRes.rows[0].business_name_ar, '[BUSINESS_NAME]');
+
+    const ordersRes = await db.query<{ count: string }>(`SELECT count(*)::text FROM public.orders WHERE id = 'ord-legacy-1'`);
+    assert.equal(ordersRes.rows[0].count, '1');
+
+    const lockRes = await db.query<{ primary_owner_email: string }>(
+      `SELECT primary_owner_email FROM public.store_meta WHERE id = 'owner_lock'`
+    );
+    assert.equal(lockRes.rows[0].primary_owner_email, 'alaa.moagaza2016@gmail.com');
+
+    const prodRes = await db.query<{
+      id: string;
+      wholesale_price_piasters: string;
+      base_stock_quantity: string;
+      base_unit: string;
+    }>(`SELECT id, wholesale_price_piasters::text, base_stock_quantity::text, base_unit FROM public.products ORDER BY id`);
+    const sugar = prodRes.rows.find((p) => p.id === 'prod-sugar');
+    assert.ok(sugar);
+    assert.equal(sugar.wholesale_price_piasters, '1000');
+    assert.equal(sugar.base_stock_quantity, '50');
+    assert.equal(sugar.base_unit, 'كيس');
+
+    const unitsRes = await db.query<{ count: string }>(
+      `SELECT count(*)::text FROM public.product_units WHERE is_default = true`
+    );
+    assert.equal(unitsRes.rows[0].count, '3');
+  });
+
+  it('Deliverables 8 & 9: executes full wholesale stock receive -> carton+custom price invoice -> driver collection -> pending handover -> accountant reconciliation -> return & cancellation', async () => {
+    // 1. Warehouse receives 10 cartons of Tea (10 * 12 = 120 base pieces)
+    const purRes = await db.query<{ res: any }>(
+      `SELECT public.receive_stock_purchase_atomic($1::uuid, $2, $3, $4::jsonb, $5, $6) AS res`,
+      [
+        UID_WAREHOUSE,
+        'شركة النيل للشاي',
+        'SUP-INV-77',
+        JSON.stringify([{ productId: 'prod-tea', unitId: 'pu-tea-carton', quantity: 10, unitCostPiasters: 9600 }]),
+        'Initial carton batch',
+        'idem-pur-1',
+      ]
+    );
+    assert.equal(purRes.rows[0].res.deduplicated, false);
+    assert.equal(purRes.rows[0].res.totalCostPiasters, 96000);
+
+    // Duplicate purchase retry must deduplicate without double adding stock
+    const purDup = await db.query<{ res: any }>(
+      `SELECT public.receive_stock_purchase_atomic($1::uuid, $2, $3, $4::jsonb, $5, $6) AS res`,
+      [
+        UID_WAREHOUSE,
+        'شركة النيل للشاي',
+        'SUP-INV-77',
+        JSON.stringify([{ productId: 'prod-tea', unitId: 'pu-tea-carton', quantity: 10, unitCostPiasters: 9600 }]),
+        'Initial carton batch',
+        'idem-pur-1',
+      ]
+    );
+    assert.equal(purDup.rows[0].res.deduplicated, true);
+
+    const teaAfterPur = await db.query<{ base_stock_quantity: string }>(
+      `SELECT base_stock_quantity::text FROM public.products WHERE id = 'prod-tea'`
+    );
+    assert.equal(teaAfterPur.rows[0].base_stock_quantity, '120');
+
+    // 2. Accountant creates wholesale customer with opening balance 50.00 EGP (5000 piasters)
+    const custRes = await db.query<{ res: any }>(
+      `SELECT public.create_customer_atomic($1::uuid, $2, $3, $4, '', 'شارع السوق', 'الحي الثاني', '', 50000, 14, 5000, '', $5) AS res`,
+      [UID_ACCOUNTANT, 'سوبر ماركت البركة', 'الحاج مصطفى', '01099887766', 'idem-cust-baraka']
+    );
+    const custId = custRes.rows[0].res.customerId as string;
+
+    // Add customer-specific custom carton price on prod-tea (110.00 EGP = 11000 piasters instead of 13000)
+    await db.query(
+      `INSERT INTO public.customer_prices (id, customer_id, product_id, unit_id, custom_price_piasters, updated_by_uid)
+       VALUES ('cp-1', $1, 'prod-tea', 'pu-tea-carton', 11000, $2)`,
+      [custId, UID_MANAGER]
+    );
+
+    // 3. Sales confirms invoice: 2 cartons tea (2 * 11000 = 22000) + 5 bags sugar (5 * 1000 = 5000) = 27000
+    // Upfront cash = 5000 piasters -> remaining = 22000 piasters
+    const invItems = [
+      { productId: 'prod-tea', unitId: 'pu-tea-carton', quantity: 2 },
+      { productId: 'prod-sugar', quantity: 5 },
+    ];
+    const invRes = await db.query<{ res: any }>(
+      `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 5000, 'cash', '', '', false, '', 'First wholesale order', NULL, $4) AS res`,
+      [UID_SALES, custId, JSON.stringify(invItems), 'idem-inv-1']
+    );
+    const inv = invRes.rows[0].res;
+    assert.equal(inv.deduplicated, false);
+    assert.equal(inv.totalPiasters, 27000);
+    assert.equal(inv.paidPiasters, 5000);
+    assert.equal(inv.remainingPiasters, 22000);
+
+    // Verify idempotency retry does NOT double-deduct stock or ledger
+    const invDup = await db.query<{ res: any }>(
+      `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 5000, 'cash', '', '', false, '', 'First wholesale order', NULL, $4) AS res`,
+      [UID_SALES, custId, JSON.stringify(invItems), 'idem-inv-1']
+    );
+    assert.equal(invDup.rows[0].res.deduplicated, true);
+    assert.equal(invDup.rows[0].res.invoiceId, inv.invoiceId);
+
+    const stockCheck = await db.query<{ id: string; base_stock_quantity: string }>(
+      `SELECT id, base_stock_quantity::text FROM public.products WHERE id IN ('prod-tea', 'prod-sugar') ORDER BY id`
+    );
+    assert.equal(stockCheck.rows.find((r) => r.id === 'prod-tea')?.base_stock_quantity, '96'); // 120 - 24
+    assert.equal(stockCheck.rows.find((r) => r.id === 'prod-sugar')?.base_stock_quantity, '45'); // 50 - 5
+
+    // Verify company cash has ONLY the 5000 upfront cash
+    const cashAfterInv = await db.query<{ net: string }>(
+      `SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount_piasters ELSE -amount_piasters END), 0)::text AS net FROM public.cash_register_entries`
+    );
+    assert.equal(cashAfterInv.rows[0].net, '5000');
+
+    // 4. Assign delivery to Driver 1
+    const delAssignRes = await db.query<{ res: any }>(
+      `SELECT public.assign_driver_delivery_atomic($1::uuid, $2, 'drv-1', 'idem-del-assign-1') AS res`,
+      [UID_WAREHOUSE, inv.invoiceId]
+    );
+    const deliveryId = delAssignRes.rows[0].res.deliveryId as string;
+    assert.equal(delAssignRes.rows[0].res.amountToCollectPiasters, 22000);
+
+    // 5. Driver 1 marks delivered and collects 22000 piasters
+    const delDoneRes = await db.query<{ res: any }>(
+      `SELECT public.update_delivery_status_atomic($1::uuid, $2, 'delivered', 22000, 'Signed by owner', '', 'idem-del-done-1') AS res`,
+      [UID_DRIVER_1, deliveryId]
+    );
+    assert.equal(delDoneRes.rows[0].res.driverHeldCashPiasters, 22000);
+
+    // CRITICAL CHECK: Company cash MUST STILL BE 5000 and invoice remaining MUST STILL BE 22000
+    const cashBeforeRecon = await db.query<{ net: string }>(
+      `SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount_piasters ELSE -amount_piasters END), 0)::text AS net FROM public.cash_register_entries`
+    );
+    assert.equal(cashBeforeRecon.rows[0].net, '5000');
+
+    const invBeforeRecon = await db.query<{ remaining_piasters: string }>(
+      `SELECT remaining_piasters::text FROM public.invoices WHERE id = $1`,
+      [inv.invoiceId]
+    );
+    assert.equal(invBeforeRecon.rows[0].remaining_piasters, '22000');
+
+    // 6. Driver submits handover (held cash -> 0, pending_reconciliation)
+    const hovRes = await db.query<{ res: any }>(
+      `SELECT public.submit_driver_cash_handover_atomic($1::uuid, 'drv-1', 22000, $2, 'End of route', 'idem-hov-1') AS res`,
+      [UID_DRIVER_1, deliveryId]
+    );
+    const handoverId = hovRes.rows[0].res.handoverId as string;
+    assert.equal(hovRes.rows[0].res.remainingDriverHeldCashPiasters, 0);
+    assert.equal(hovRes.rows[0].res.status, 'pending_reconciliation');
+
+    // Driver attempting self-reconciliation must fail
+    await assert.rejects(
+      db.query(
+        `SELECT public.reconcile_driver_cash_handover_atomic($1::uuid, $2, 22000, '[]'::jsonb, 'Self', 'idem-recon-bad')`,
+        [UID_DRIVER_1, handoverId]
+      ),
+      /FORBIDDEN_ROLE:DRIVER/
+    );
+
+    // 7. Accountant reconciles handover -> company cash becomes 27000, invoice becomes 'paid', customer balance returns to 5000
+    const reconRes = await db.query<{ res: any }>(
+      `SELECT public.reconcile_driver_cash_handover_atomic($1::uuid, $2, 22000, '[]'::jsonb, 'Counted & matched', 'idem-recon-1') AS res`,
+      [UID_ACCOUNTANT, handoverId]
+    );
+    assert.equal(reconRes.rows[0].res.reconciledPiasters, 22000);
+    assert.equal(reconRes.rows[0].res.variancePiasters, 0);
+
+    // Duplicate reconciliation check
+    const reconDup = await db.query<{ res: any }>(
+      `SELECT public.reconcile_driver_cash_handover_atomic($1::uuid, $2, 22000, '[]'::jsonb, 'Counted & matched', 'idem-recon-1') AS res`,
+      [UID_ACCOUNTANT, handoverId]
+    );
+    assert.equal(reconDup.rows[0].res.deduplicated, true);
+
+    const cashAfterRecon = await db.query<{ net: string }>(
+      `SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount_piasters ELSE -amount_piasters END), 0)::text AS net FROM public.cash_register_entries`
+    );
+    assert.equal(cashAfterRecon.rows[0].net, '27000');
+
+    const invAfterRecon = await db.query<{ status: string; paid_piasters: string; remaining_piasters: string }>(
+      `SELECT status, paid_piasters::text, remaining_piasters::text FROM public.invoices WHERE id = $1`,
+      [inv.invoiceId]
+    );
+    assert.equal(invAfterRecon.rows[0].status, 'paid');
+    assert.equal(invAfterRecon.rows[0].paid_piasters, '27000');
+    assert.equal(invAfterRecon.rows[0].remaining_piasters, '0');
+
+    // 8. Partial Return (1 carton tea good -> restores +12 pieces, credit_to_account) + Damaged Return (2 sugar -> cash_refund, NO stock restore)
+    const invItemsRows = await db.query<{ id: string; product_id: string }>(
+      `SELECT id, product_id FROM public.invoice_items WHERE invoice_id = $1`,
+      [inv.invoiceId]
+    );
+    const teaItemId = invItemsRows.rows.find((r) => r.product_id === 'prod-tea')!.id;
+    const sugarItemId = invItemsRows.rows.find((r) => r.product_id === 'prod-sugar')!.id;
+
+    const ret1 = await db.query<{ res: any }>(
+      `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'credit_to_account', 'Excess stock', 'idem-ret-1') AS res`,
+      [
+        UID_MANAGER,
+        inv.invoiceId,
+        JSON.stringify([{ invoiceItemId: teaItemId, unitId: 'pu-tea-carton', quantity: 1, isDamaged: false }]),
+      ]
+    );
+    assert.equal(ret1.rows[0].res.totalReturnPiasters, 11000);
+    assert.equal(ret1.rows[0].res.returnType, 'partial_return');
+
+    // Damaged return on 2 bags of sugar with cash refund (2 * 1000 = 2000)
+    const ret2 = await db.query<{ res: any }>(
+      `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'cash_refund', 'Torn bags on arrival', 'idem-ret-2') AS res`,
+      [
+        UID_ACCOUNTANT,
+        inv.invoiceId,
+        JSON.stringify([{ invoiceItemId: sugarItemId, quantity: 2, isDamaged: true }]),
+      ]
+    );
+    assert.equal(ret2.rows[0].res.totalReturnPiasters, 2000);
+    assert.equal(ret2.rows[0].res.returnType, 'damaged_goods');
+
+    // Tea restored 96 -> 108; Sugar stayed 45 (damaged did NOT restore sellable stock!)
+    const stockAfterReturns = await db.query<{ id: string; base_stock_quantity: string }>(
+      `SELECT id, base_stock_quantity::text FROM public.products WHERE id IN ('prod-tea', 'prod-sugar')`
+    );
+    assert.equal(stockAfterReturns.rows.find((r) => r.id === 'prod-tea')?.base_stock_quantity, '108');
+    assert.equal(stockAfterReturns.rows.find((r) => r.id === 'prod-sugar')?.base_stock_quantity, '45');
+
+    // Company cash dropped 27000 -> 25000 after 2000 cash refund
+    const cashAfterRefund = await db.query<{ net: string }>(
+      `SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount_piasters ELSE -amount_piasters END), 0)::text AS net FROM public.cash_register_entries`
+    );
+    assert.equal(cashAfterRefund.rows[0].net, '25000');
+
+    // Customer balance check: opening(5000) + inv(27000) - upfront(5000) - handover(22000) - ret1(11000) - ret2_credit(2000) + ret2_cash_debit(2000) = -6000 (60 EGP store credit!)
+    const balView = await db.query<{
+      authoritative_balance_piasters: string;
+      cached_balance_piasters: string;
+      drift_piasters: string;
+    }>(
+      `SELECT authoritative_balance_piasters::text, cached_balance_piasters::text, drift_piasters::text FROM public.customer_balances_view WHERE customer_id = $1`,
+      [custId]
+    );
+    assert.equal(balView.rows[0].authoritative_balance_piasters, '-6000');
+    assert.equal(balView.rows[0].cached_balance_piasters, '-6000');
+    assert.equal(balView.rows[0].drift_piasters, '0');
+
+    // 9. Invoice cancellation before delivery restores stock & reverses ledger cleanly
+    const invCancelTarget = await db.query<{ res: any }>(
+      `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 0, 'cash', '', '', false, '', 'Will cancel', NULL, 'idem-inv-cancel-target') AS res`,
+      [UID_SALES, custId, JSON.stringify([{ productId: 'prod-sugar', quantity: 5 }])]
+    );
+    const sugarBeforeCancel = await db.query<{ base_stock_quantity: string }>(
+      `SELECT base_stock_quantity::text FROM public.products WHERE id = 'prod-sugar'`
+    );
+    assert.equal(sugarBeforeCancel.rows[0].base_stock_quantity, '40');
+
+    const cancelRes = await db.query<{ res: any }>(
+      `SELECT public.cancel_confirmed_invoice_atomic($1::uuid, $2, 'Customer changed order before dispatch', 'idem-cancel-1') AS res`,
+      [UID_MANAGER, invCancelTarget.rows[0].res.invoiceId]
+    );
+    assert.equal(cancelRes.rows[0].res.status, 'cancelled');
+    assert.equal(cancelRes.rows[0].res.newCustomerBalancePiasters, -6000);
+
+    const sugarAfterCancel = await db.query<{ base_stock_quantity: string }>(
+      `SELECT base_stock_quantity::text FROM public.products WHERE id = 'prod-sugar'`
+    );
+    assert.equal(sugarAfterCancel.rows[0].base_stock_quantity, '45');
+  });
+
+  it('Security & Triggers: blocks ledger/balance tampering, unprivileged overrides, anon RPCs, and enforces strict DRIVER RLS isolation', async () => {
+    // 1. Direct UPDATE/DELETE on immutable ledger & stock_movements must fail
+    await assert.rejects(
+      db.query(`UPDATE public.customer_ledger_transactions SET debit_piasters = 0`),
+      /IMMUTABLE_LEDGER_RECORD/
+    );
+    await assert.rejects(
+      db.query(`DELETE FROM public.stock_movements`),
+      /IMMUTABLE_LEDGER_RECORD/
+    );
+    await assert.rejects(
+      db.query(`UPDATE public.customers SET cached_balance_piasters = 0`),
+      /DIRECT_BALANCE_MUTATION_FORBIDDEN/
+    );
+
+    // 2. Sales Employee cannot apply >5% discount (e.g., 1000 bps) or exceed credit limit
+    const custRes = await db.query<{ id: string }>(
+      `SELECT id FROM public.customers WHERE phone = '01099887766' LIMIT 1`
+    );
+    const custId = custRes.rows[0].id;
+
+    await assert.rejects(
+      db.query(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 1000, 0, 0, 'cash', 'Trying discount', '', false, '', '', NULL, 'idem-bad-disc')`,
+        [UID_SALES, custId, JSON.stringify([{ productId: 'prod-sugar', quantity: 1 }])]
+      ),
+      /DISCOUNT_APPROVAL_REQUIRED/
+    );
+
+    // 3. Manager WITH discount + neg-stock reason still rejected if credit limit exceeded without credit override reason
+    await assert.rejects(
+      db.query(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 1000, 0, 0, 'cash', 'Approved VIP 10% disc', '', true, 'Next truck arriving today', '', NULL, 'idem-mgr-no-credit-reason')`,
+        [UID_MANAGER, custId, JSON.stringify([{ productId: 'prod-oil', quantity: 42 }])]
+      ),
+      /CREDIT_LIMIT_EXCEEDED/
+    );
+
+    // Manager WITH discount, credit, and negative-stock override reasons succeeds
+    const overrideInv = await db.query<{ res: any }>(
+      `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 1000, 0, 0, 'cash', 'Approved VIP 10% disc', 'Manager bulk oil credit override', true, 'Next truck arriving today', '', NULL, 'idem-mgr-override') AS res`,
+      [UID_MANAGER, custId, JSON.stringify([{ productId: 'prod-oil', quantity: 42 }])] // 40 in stock -> -2 base stock!
+    );
+    assert.equal(overrideInv.rows[0].res.discountTotalPiasters, 35700); // 10% of 42 * 8500 (357000)
+
+    const oilStock = await db.query<{ base_stock_quantity: string; stock_quantity: number }>(
+      `SELECT base_stock_quantity::text, stock_quantity FROM public.products WHERE id = 'prod-oil'`
+    );
+    assert.equal(oilStock.rows[0].base_stock_quantity, '-2');
+    assert.equal(oilStock.rows[0].stock_quantity, 0);
+
+    // Restore oil stock back (+10 -> 8) so negative deficit reconciles cleanly
+    await db.query(
+      `SELECT public.adjust_stock_atomic($1::uuid, 'prod-oil', 10, 'Restock truck arrived', 'opening_stock', false, 'idem-oil-restock')`,
+      [UID_WAREHOUSE]
+    );
+    const oilRestored = await db.query<{ base_stock_quantity: string }>(
+      `SELECT base_stock_quantity::text FROM public.products WHERE id = 'prod-oil'`
+    );
+    assert.equal(oilRestored.rows[0].base_stock_quantity, '8');
+
+    // 4. Anon role cannot execute SECURITY DEFINER RPCs or read customers
+    await db.exec('BEGIN');
+    try {
+      await db.exec('SET LOCAL ROLE anon');
+      await assert.rejects(
+        db.query(`SELECT public.create_customer_atomic($1::uuid, 'X', 'Y', '01000000000')`, [UID_OWNER]),
+        /permission denied/
+      );
+    } finally {
+      await db.exec('ROLLBACK');
+    }
+
+    await db.exec('BEGIN');
+    try {
+      await db.exec('SET LOCAL ROLE anon');
+      await assert.rejects(
+        db.query(`SELECT * FROM public.customers`),
+        /permission denied/
+      );
+    } finally {
+      await db.exec('ROLLBACK');
+    }
+
+    // 5. DRIVER 2 under authenticated RLS sees ZERO of DRIVER 1's deliveries and cannot read expenses
+    await db.exec('BEGIN');
+    try {
+      await db.exec('SET LOCAL ROLE authenticated');
+      await db.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [UID_DRIVER_2]);
+      const drv2Deliveries = await db.query<{ id: string }>(`SELECT id FROM public.deliveries`);
+      assert.equal(drv2Deliveries.rows.length, 0);
+      const drv2OwnProfile = await db.query<{ id: string }>(`SELECT id FROM public.drivers`);
+      assert.deepEqual(drv2OwnProfile.rows.map((r) => r.id), ['drv-2']);
+      const drv2Expenses = await db.query<{ id: string }>(`SELECT id FROM public.expenses`);
+      assert.equal(drv2Expenses.rows.length, 0); // RLS hides expenses from DRIVER
+    } finally {
+      await db.exec('ROLLBACK');
+    }
+  });
+
+  it('Deliverable 7: handles concurrent invoice stock races, credit-limit races, and overpayment races safely without ledger drift', async () => {
+    // Create bounded customer: credit limit 20,000 piasters (200 EGP), 0 opening balance
+    const custRes = await db.query<{ res: any }>(
+      `SELECT public.create_customer_atomic($1::uuid, 'متجر التنافس', 'سعيد', '01122334455', '', '', '', '', 20000, 7, 0, '', 'idem-cust-race') AS res`,
+      [UID_MANAGER]
+    );
+    const raceCustId = custRes.rows[0].res.customerId as string;
+
+    // Product prod-race with exact 10 pieces at 1000 piasters each
+    await db.exec(`
+      INSERT INTO public.products (id, name, category_id, price, wholesale_price_piasters, base_stock_quantity, stock_quantity, track_stock, is_active, is_available)
+      VALUES ('prod-race', 'Race Item', 'cat-dry', 10.00, 1000, 10, 10, true, true, true);
+    `);
+
+    // Race A: 3 concurrent invoice requests each wanting 4 pieces (12 total requested, only 10 in stock)
+    const stockRaces = await Promise.allSettled([
+      db.query(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 0, 'cash', '', '', false, '', '', NULL, 'race-stk-1') AS res`,
+        [UID_SALES, raceCustId, JSON.stringify([{ productId: 'prod-race', quantity: 4 }])]
+      ),
+      db.query(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 0, 'cash', '', '', false, '', '', NULL, 'race-stk-2') AS res`,
+        [UID_SALES, raceCustId, JSON.stringify([{ productId: 'prod-race', quantity: 4 }])]
+      ),
+      db.query(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 0, 'cash', '', '', false, '', '', NULL, 'race-stk-3') AS res`,
+        [UID_SALES, raceCustId, JSON.stringify([{ productId: 'prod-race', quantity: 4 }])]
+      ),
+    ]);
+
+    const fulfilledStock = stockRaces.filter((r) => r.status === 'fulfilled');
+    const rejectedStock = stockRaces.filter((r) => r.status === 'rejected');
+    assert.equal(fulfilledStock.length, 2);
+    assert.equal(rejectedStock.length, 1);
+    assert.match(String((rejectedStock[0] as PromiseRejectedResult).reason), /INSUFFICIENT_STOCK/);
+
+    // Now race-stk-1 & race-stk-2 used 8000 piasters of the 20,000 credit limit (remaining credit = 12,000)
+    // Race B: 2 concurrent invoices on prod-sugar (1000 each) for qty=7 (7000 piasters each = 14000 > 12000 remaining credit)
+    const creditRaces = await Promise.allSettled([
+      db.query(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 0, 'cash', '', '', false, '', '', NULL, 'race-crd-1') AS res`,
+        [UID_SALES, raceCustId, JSON.stringify([{ productId: 'prod-sugar', quantity: 7 }])]
+      ),
+      db.query(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 0, 'cash', '', '', false, '', '', NULL, 'race-crd-2') AS res`,
+        [UID_SALES, raceCustId, JSON.stringify([{ productId: 'prod-sugar', quantity: 7 }])]
+      ),
+    ]);
+
+    assert.equal(creditRaces.filter((r) => r.status === 'fulfilled').length, 1);
+    const rejectedCredit = creditRaces.filter((r) => r.status === 'rejected');
+    assert.equal(rejectedCredit.length, 1);
+    assert.match(String((rejectedCredit[0] as PromiseRejectedResult).reason), /CREDIT_LIMIT_EXCEEDED/);
+
+    // Race C: 2 concurrent payments against the 7,000 invoice each trying to pay 5,000 (10,000 > 7,000)
+    const fulfilledCreditInvId = (
+      (creditRaces.find((r) => r.status === 'fulfilled') as PromiseFulfilledResult<any>).value.rows[0].res
+    ).invoiceId as string;
+
+    const payRaces = await Promise.allSettled([
+      db.query(
+        `SELECT public.record_payment_atomic($1::uuid, $2, 5000, 'cash', $3, '', '', 'race-pay-1') AS res`,
+        [UID_ACCOUNTANT, raceCustId, fulfilledCreditInvId]
+      ),
+      db.query(
+        `SELECT public.record_payment_atomic($1::uuid, $2, 5000, 'cash', $3, '', '', 'race-pay-2') AS res`,
+        [UID_ACCOUNTANT, raceCustId, fulfilledCreditInvId]
+      ),
+    ]);
+
+    assert.equal(payRaces.filter((r) => r.status === 'fulfilled').length, 1);
+    const rejectedPay = payRaces.filter((r) => r.status === 'rejected');
+    assert.equal(rejectedPay.length, 1);
+    assert.match(String((rejectedPay[0] as PromiseRejectedResult).reason), /OVERPAYMENT_NOT_ALLOWED/);
+
+    // Final reconciliation check: ZERO drift
+    const reconCheck = await db.query<{ res: any }>(
+      `SELECT public.reconcile_customer_balance($1::uuid, $2) AS res`,
+      [UID_ACCOUNTANT, raceCustId]
+    );
+    assert.equal(reconCheck.rows[0].res.driftPiasters, 0);
+    assert.equal(reconCheck.rows[0].res.authoritativeBalancePiasters, 10000); // 4000 + 4000 + 7000 - 5000
+  });
+
+  it('Deliverable 5: rollback script aborts when live financial rows exist and cleanly undoes empty additive tables while preserving legacy data', async () => {
+    // 1. Live wholesale DB must REFUSE rollback
+    await assert.rejects(db.exec(ROLLBACK_999), /ROLLBACK_ABORTED_LIVE_FINANCIAL_DATA_EXISTS/);
+
+    // 2. Fresh migrated DB with zero live wholesale financial rows rolls back cleanly without losing legacy data
+    const cleanDb = await createBootstrappedPg();
+    try {
+      await cleanDb.exec(LEGACY_SCHEMA_SQL);
+      await seedLegacyProductionSnapshot(cleanDb);
+      await cleanDb.exec(MIGRATION_001);
+      await cleanDb.exec(MIGRATION_002);
+      await cleanDb.exec(MIGRATION_003);
+      await cleanDb.exec(ROLLBACK_999);
+
+      const legacyOrd = await cleanDb.query<{ count: string }>(
+        `SELECT count(*)::text FROM public.orders WHERE id = 'ord-legacy-1'`
+      );
+      assert.equal(legacyOrd.rows[0].count, '1');
+
+      const invExists = await cleanDb.query<{ exists: boolean }>(
+        `SELECT to_regclass('public.invoices') IS NOT NULL AS exists`
+      );
+      assert.equal(invExists.rows[0].exists, false);
+    } finally {
+      await cleanDb.close();
+    }
+  });
+});

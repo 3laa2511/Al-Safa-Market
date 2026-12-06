@@ -1,0 +1,94 @@
+-- ============================================================================
+-- Non-Destructive Rollback Script (Pre-Production / Pre-Cutover Additive Undo)
+-- IMPORTANT:
+--   - ONLY execute if rolling back Phase 2 additive objects BEFORE wholesale
+--     transactions are recorded in production.
+--   - Does NOT touch legacy store_settings, categories, products, promotions,
+--     coupons, orders, store_meta, admin_users, admin_invitations, or audit_logs rows.
+-- ============================================================================
+
+BEGIN;
+
+-- 0. Safety Guard FIRST: Refuse rollback if ANY live wholesale financial data exists
+DO $$
+DECLARE
+  v_count bigint := 0;
+BEGIN
+  IF to_regclass('public.invoices') IS NOT NULL THEN
+    SELECT v_count + count(*) INTO v_count FROM public.invoices;
+  END IF;
+  IF to_regclass('public.payments') IS NOT NULL THEN
+    SELECT v_count + count(*) INTO v_count FROM public.payments;
+  END IF;
+  IF to_regclass('public.customer_ledger_transactions') IS NOT NULL THEN
+    SELECT v_count + count(*) INTO v_count FROM public.customer_ledger_transactions;
+  END IF;
+
+  IF v_count > 0 THEN
+    RAISE EXCEPTION 'ROLLBACK_ABORTED_LIVE_FINANCIAL_DATA_EXISTS: Take logical backup before manual archival';
+  END IF;
+END $$;
+
+-- 1. Drop Wholesale RPCs
+DROP FUNCTION IF EXISTS public.close_cash_register_atomic(uuid, date, bigint, text);
+DROP FUNCTION IF EXISTS public.record_expense_atomic(uuid, text, text, bigint, text, date, text);
+DROP FUNCTION IF EXISTS public.record_financial_adjustment_atomic(uuid, text, text, bigint, text, text);
+DROP FUNCTION IF EXISTS public.process_return_atomic(uuid, text, jsonb, text, text, text);
+DROP FUNCTION IF EXISTS public.cancel_confirmed_invoice_atomic(uuid, text, text, text);
+DROP FUNCTION IF EXISTS public.reconcile_driver_cash_handover_atomic(uuid, text, bigint, jsonb, text, text);
+DROP FUNCTION IF EXISTS public.submit_driver_cash_handover_atomic(uuid, text, bigint, text, text, text);
+DROP FUNCTION IF EXISTS public.update_delivery_status_atomic(uuid, text, text, bigint, text, text, text);
+DROP FUNCTION IF EXISTS public.assign_driver_delivery_atomic(uuid, text, text, text);
+DROP FUNCTION IF EXISTS public.record_payment_atomic(uuid, text, bigint, text, text, text, text, text);
+DROP FUNCTION IF EXISTS public.confirm_invoice_atomic(uuid, text, jsonb, integer, bigint, bigint, text, text, text, boolean, text, text, text, text);
+DROP FUNCTION IF EXISTS public.adjust_stock_atomic(uuid, text, bigint, text, text, boolean, text);
+DROP FUNCTION IF EXISTS public.receive_stock_purchase_atomic(uuid, text, text, jsonb, text, text);
+DROP FUNCTION IF EXISTS public.create_customer_atomic(uuid, text, text, text, text, text, text, text, bigint, integer, bigint, text, text);
+DROP FUNCTION IF EXISTS public.reconcile_customer_balance(uuid, text);
+DROP FUNCTION IF EXISTS public.assert_erp_actor_permission(uuid, text[]);
+
+-- 2. Drop Views
+DROP VIEW IF EXISTS public.driver_cash_summary_view;
+DROP VIEW IF EXISTS public.customer_balances_view;
+
+-- 3. Drop New Wholesale Tables (cascades their RLS policies safely)
+DROP TABLE IF EXISTS public.cash_register_closings;
+DROP TABLE IF EXISTS public.cash_register_entries;
+DROP TABLE IF EXISTS public.expenses;
+DROP TABLE IF EXISTS public.return_items;
+DROP TABLE IF EXISTS public.returns;
+DROP TABLE IF EXISTS public.driver_cash_handovers;
+DROP TABLE IF EXISTS public.delivery_items;
+DROP TABLE IF EXISTS public.deliveries;
+DROP TABLE IF EXISTS public.drivers;
+DROP TABLE IF EXISTS public.payments;
+DROP TABLE IF EXISTS public.invoice_items;
+DROP TABLE IF EXISTS public.invoices;
+DROP TABLE IF EXISTS public.sales_order_items;
+DROP TABLE IF EXISTS public.sales_orders;
+DROP TABLE IF EXISTS public.customer_ledger_transactions;
+DROP TABLE IF EXISTS public.customer_prices;
+DROP TABLE IF EXISTS public.customers;
+DROP TABLE IF EXISTS public.stock_movements;
+DROP TABLE IF EXISTS public.stock_purchase_items;
+DROP TABLE IF EXISTS public.stock_purchases;
+DROP TABLE IF EXISTS public.product_units;
+DROP TABLE IF EXISTS public.erp_idempotency_keys;
+
+-- 4. Drop RLS Role Helper & Trigger Functions after dependent policies/tables are gone
+DROP FUNCTION IF EXISTS public.current_active_erp_role();
+DROP FUNCTION IF EXISTS public.erp_guard_invoice_mutation();
+DROP FUNCTION IF EXISTS public.erp_guard_customer_cached_aggregates();
+DROP FUNCTION IF EXISTS public.erp_forbid_mutation();
+
+-- 5. Drop Sequences
+DROP SEQUENCE IF EXISTS public.purchase_number_seq;
+DROP SEQUENCE IF EXISTS public.return_number_seq;
+DROP SEQUENCE IF EXISTS public.handover_number_seq;
+DROP SEQUENCE IF EXISTS public.delivery_number_seq;
+DROP SEQUENCE IF EXISTS public.payment_number_seq;
+DROP SEQUENCE IF EXISTS public.invoice_number_seq;
+DROP SEQUENCE IF EXISTS public.sales_order_number_seq;
+DROP SEQUENCE IF EXISTS public.customer_code_seq;
+
+COMMIT;
