@@ -46,6 +46,7 @@ DROP FUNCTION IF EXISTS public.receive_stock_purchase_atomic(uuid, text, text, j
 DROP FUNCTION IF EXISTS public.create_customer_atomic(uuid, text, text, text, text, text, text, text, bigint, integer, bigint, text, text);
 DROP FUNCTION IF EXISTS public.reconcile_customer_balance(uuid, text);
 DROP FUNCTION IF EXISTS public.cutover_legacy_to_wholesale_inventory_atomic(uuid);
+DROP FUNCTION IF EXISTS public.erp_apply_product_stock_update(text, bigint, boolean, bigint);
 DROP FUNCTION IF EXISTS public.assert_inventory_owned_by_wholesale();
 DROP FUNCTION IF EXISTS public.assert_erp_actor_permission(uuid, text[]);
 
@@ -77,13 +78,24 @@ DROP TABLE IF EXISTS public.stock_purchases;
 DROP TABLE IF EXISTS public.product_units;
 DROP TABLE IF EXISTS public.erp_idempotency_keys;
 
--- 4. Drop RLS Role Helper & Trigger Functions after dependent policies/tables are gone
+-- 4. Drop RLS Role Helper, Trigger Functions, & Inventory Writer Role
+DROP POLICY IF EXISTS erp_writer_select_products ON public.products;
+DROP POLICY IF EXISTS erp_writer_update_products ON public.products;
 DROP TRIGGER IF EXISTS trg_guard_products_inventory_owner ON public.products;
 DROP FUNCTION IF EXISTS public.guard_legacy_product_stock_writes();
 DROP FUNCTION IF EXISTS public.current_active_erp_role();
 DROP FUNCTION IF EXISTS public.erp_guard_invoice_mutation();
 DROP FUNCTION IF EXISTS public.erp_guard_customer_cached_aggregates();
 DROP FUNCTION IF EXISTS public.erp_forbid_mutation();
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'erp_inventory_writer') THEN
+    REVOKE ALL ON TABLE public.products FROM erp_inventory_writer;
+    REVOKE ALL ON SCHEMA public FROM erp_inventory_writer;
+    DROP ROLE erp_inventory_writer;
+  END IF;
+END $$;
 
 -- 5. Drop Sequences
 DROP SEQUENCE IF EXISTS public.purchase_number_seq;

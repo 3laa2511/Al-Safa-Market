@@ -74,5 +74,34 @@ All inventory-writing transactions and the cutover procedure obey the following 
    - When `T_cutover` commits `inventory_write_owner = 'wholesale_erp'`, under PostgreSQL `READ COMMITTED` isolation `T_new_legacy` re-fetches the newly committed `store_settings` row, sees `'wholesale_erp'`, and immediately aborts with `LEGACY_ORDERING_RETIRED:wholesale_erp` (or `LEGACY_INVENTORY_WRITE_BLOCKED:wholesale_erp`).
 3. **Direct Admin Catalog Stock Writes (`server/handlers/adminCatalogHandler.ts` + DB trigger)**:
    - Server-side handlers check `store_settings.inventory_write_owner` (defaulting safely to `'legacy_storefront'` on pre-migration databases) and reject direct legacy stock initialization (`POST`), stock/track_stock mutations (`PATCH`), availability overrides on tracked goods, and demo catalog stock seeds with HTTP `409 LEGACY_STOCK_WRITE_RETIRED` once frozen or cut over.
-   - Database trigger `trg_guard_products_inventory_owner` (`BEFORE INSERT OR UPDATE ON public.products`) provides defense-in-depth with zero bidirectional stock syncing: it permits only audited ERP RPCs flagged with transaction-local `app.erp_stock_write = 'on'`, forbids direct `base_stock_quantity` tampering (`DIRECT_BASE_STOCK_MUTATION_FORBIDDEN`), and blocks non-ERP `stock_quantity` writes post-cutover via `FOR SHARE` check on `store_settings ('main')`.
+   - Database trigger `trg_guard_products_inventory_owner` (`BEFORE INSERT OR UPDATE ON public.products`) runs as **`SECURITY INVOKER`** (`SET search_path = public, pg_temp`) with zero bidirectional stock syncing: it trusts **no caller-modifiable custom GUC** (`app.erp_stock_write` was removed), permits `base_stock_quantity` and post-cutover `stock_quantity` updates **only** when `TG_OP = 'UPDATE' AND current_user = 'erp_inventory_writer'`, forbids direct `base_stock_quantity` tampering (`DIRECT_BASE_STOCK_MUTATION_FORBIDDEN`), and blocks non-ERP `stock_quantity` writes post-cutover via a `FOR SHARE` check on `store_settings ('main')`.
 
+---
+
+## 5. Final Trusted Inventory-Write Security Model (Post-Hardening)
+
+1. **No Custom GUC Trust (`app.erp_stock_write` Removed)**:
+   - Custom PostgreSQL GUCs (`SET LOCAL app.erp_stock_write = 'on'`) are NOT a security boundary because any database session can set them. All references to `app.erp_stock_write` have been removed from `002_wholesale_rpcs.sql` and `004_phase2_review_corrections.sql`.
+2. **Narrow Internal Writer Role & Write Gate (`erp_inventory_writer`)**:
+   - `erp_inventory_writer` (`NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`) owns `public.erp_apply_product_stock_update(text, bigint, boolean, bigint)` (`SECURITY DEFINER`, `SET search_path = public, pg_temp`).
+   - Least-privilege grants on `erp_inventory_writer`: `USAGE ON SCHEMA public`, `SELECT, UPDATE (base_stock_quantity, stock_quantity, is_available, purchase_cost_piasters, updated_at)` on `public.products` (with RLS policies `erp_writer_select_products` and `erp_writer_update_products` allowing updates even on inactive products during cancellations/returns), and `EXECUTE` on `public.assert_inventory_owned_by_wholesale()`. Zero access to orders, customers, ledger, or financials.
+   - `EXECUTE` on `public.erp_apply_product_stock_update(...)` is **revoked from `PUBLIC`, `anon`, `authenticated`, and `service_role`**, and granted **only** to the migration role (`current_user`, owner of the `SECURITY DEFINER` stock RPCs).
+3. **Allowed Inventory Mutation Paths & Roles**:
+   - **Pre-cutover (`'legacy_storefront'`)**: Backend `service_role` executes `submit_order_atomic` (owned by migration role) and legacy catalog edits in `adminCatalogHandler.ts` cleanly.
+   - **Post-cutover (`'wholesale_erp'`)**: Backend `service_role` can mutate inventory **only** through the audited `SECURITY DEFINER` RPCs (`receive_stock_purchase_atomic`, `adjust_stock_atomic`, `confirm_invoice_atomic`, `cancel_confirmed_invoice_atomic`, `process_return_atomic`, and `cutover_legacy_to_wholesale_inventory_atomic`), each calling `erp_apply_product_stock_update`. Direct `UPDATE` on `products.base_stock_quantity` or `products.stock_quantity` fails even if `service_role` sets `app.erp_stock_write = 'on'`.
+   - `PUBLIC`, `anon`, `authenticated`, and ordinary roles have `INSERT, UPDATE, DELETE` explicitly revoked on `public.products`, `public.store_settings`, `public.orders`, and `public.coupons`, and have zero `EXECUTE` on wholesale RPCs or `SET ROLE erp_inventory_writer`.
+4. **RPC Authorization Contract**:
+   - Every Node/Vercel ERP handler verifies a Supabase JWT (`Bearer <token>`), rejects forged `actor_uid`/`role`/`driverId` inputs (`server/erpTrustedActor.ts`), binds `p_actor_uid` strictly from the verified JWT session, and calls the PostgreSQL RPC where `assert_erp_actor_permission(p_actor_uid, allowed_roles)` re-validates active staff role in `public.admin_users`. All `SECURITY DEFINER` functions pin `SET search_path = public, pg_temp`.
+
+---
+
+## 6. Verification & Pre-Production Blockers
+
+1. **Test Database Safety Requirements (`server/pgTestSafety.ts`)**:
+   - Destructive multi-connection PostgreSQL concurrency tests accept **`TEST_POSTGRES_URL` only** (zero `DATABASE_URL` fallback), reject Supabase/cloud/production hostnames, require database names ending in `_test` or `_disposable`, require explicit `ALLOW_DISPOSABLE_TEST_DB_RESET=1`, verify `current_database()` on the server before running DDL, and never log credentials or passwords.
+2. **Current Verification Coverage**:
+   - Unit logic, handler security/actor-binding tests, `pgTestSafety` tests, and full PGlite SQL migration/RPC/trigger/adversarial GUC & role tests (`server/wholesalePostgres.integration.test.ts`) execute and pass in-repo.
+   - `server/wholesaleRealPgConcurrency.test.ts` (real multi-connection PostgreSQL concurrency suite covering Races A–D + GUC/role isolation) is **explicitly skipped** unless `TEST_POSTGRES_URL` points to an isolated disposable PostgreSQL instance (not present in the current sandbox).
+3. **Remaining Blockers Before Production Approval**:
+   - **Blocker 1 (Required)**: Execute `npx --yes tsx --test server/wholesaleRealPgConcurrency.test.ts` against a real multi-connection PostgreSQL 15+ instance (e.g., local Docker/CI disposable `_test` DB) and record passing results for Races A–D and cutover lock serialization.
+   - **Residual Hardening Item (Phase 3 Pre-Cutover)**: `001_wholesale_foundation.sql` / `002_wholesale_rpcs.sql` still use `app.erp_ledger_write` on `customers` and `invoices` triggers (client roles already have zero write grants per `003`, leaving only `service_role` able to touch them directly). Replace `app.erp_ledger_write` with a role-gated helper (`erp_ledger_writer`) before production wholesale cutover.

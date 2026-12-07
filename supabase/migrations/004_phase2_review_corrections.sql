@@ -136,6 +136,13 @@ BEGIN
     );
   END IF;
 
+  -- Transfer ownership inside this FOR UPDATE transaction before invoking
+  -- erp_apply_product_stock_update so the internal write gate passes atomically.
+  -- If any step below fails, the entire transaction rolls back safely.
+  UPDATE public.store_settings
+  SET inventory_write_owner = 'wholesale_erp', updated_at = now()
+  WHERE id = 'main';
+
   -- Reconcile any legacy stock_quantity changes since initial 001/004 migration
   FOR v_prod IN
     SELECT *
@@ -147,14 +154,12 @@ BEGIN
     v_delta := v_target_base - v_prod.base_stock_quantity;
 
     IF v_delta <> 0 AND v_prod.track_stock = true THEN
-      PERFORM set_config('app.erp_stock_write', 'on', true);
-      UPDATE public.products
-      SET
-        base_stock_quantity = v_target_base,
-        is_available = (v_target_base > 0),
-        updated_at = now()
-      WHERE id = v_prod.id;
-      PERFORM set_config('app.erp_stock_write', 'off', true);
+      PERFORM public.erp_apply_product_stock_update(
+        v_prod.id,
+        v_target_base,
+        (v_target_base > 0),
+        NULL
+      );
 
       INSERT INTO public.stock_movements (
         id, product_id, movement_type, quantity_delta, previous_base_qty, new_base_qty,
@@ -176,10 +181,6 @@ BEGIN
       v_synced_count := v_synced_count + 1;
     END IF;
   END LOOP;
-
-  UPDATE public.store_settings
-  SET inventory_write_owner = 'wholesale_erp', updated_at = now()
-  WHERE id = 'main';
 
   INSERT INTO public.audit_logs (
     id, actor_uid, actor_email, actor_role, action, target_type, target_id, summary, metadata
@@ -352,20 +353,22 @@ END;
 $$;
 
 -- ----------------------------------------------------------------------------
--- 4. Single-Writer Trigger Guard on public.products (NO Bidirectional Sync)
--- Blocks direct legacy stock writes (e.g. adminCatalogHandler or raw UPDATE)
--- after cutover and prevents tampering with base_stock_quantity outside ERP RPCs.
+-- 4. Single-Writer Trigger Guard on public.products (NO Custom GUC Trust)
+-- MUST be SECURITY INVOKER so current_user reflects the actual role updating
+-- public.products. Only public.erp_apply_product_stock_update (owned by
+-- erp_inventory_writer) executes with current_user = 'erp_inventory_writer'.
+-- Caller-set custom GUCs (app.erp_stock_write) have ZERO effect.
 -- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.guard_legacy_product_stock_writes()
 RETURNS trigger
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_owner text;
 BEGIN
-  IF current_setting('app.erp_stock_write', true) = 'on' THEN
+  IF TG_OP = 'UPDATE' AND current_user = 'erp_inventory_writer' THEN
     RETURN NEW;
   END IF;
 
@@ -383,7 +386,7 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  -- UPDATE path
+  -- UPDATE path for all callers other than erp_inventory_writer
   IF NEW.base_stock_quantity IS DISTINCT FROM OLD.base_stock_quantity THEN
     RAISE EXCEPTION 'DIRECT_BASE_STOCK_MUTATION_FORBIDDEN';
   END IF;
@@ -411,13 +414,28 @@ CREATE TRIGGER trg_guard_products_inventory_owner
   EXECUTE FUNCTION public.guard_legacy_product_stock_writes();
 
 -- ----------------------------------------------------------------------------
--- 5. Lock Down New Helper Privileges
+-- 5. Lock Down Table DML & Function Privileges
 -- ----------------------------------------------------------------------------
+REVOKE INSERT, UPDATE, DELETE ON TABLE
+  public.products,
+  public.store_settings,
+  public.orders,
+  public.coupons
+FROM PUBLIC, anon, authenticated;
+
 REVOKE ALL ON FUNCTION public.assert_inventory_owned_by_wholesale() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.erp_apply_product_stock_update(text, bigint, boolean, bigint) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public.cutover_legacy_to_wholesale_inventory_atomic(uuid) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.submit_order_atomic(text, text, text, text, text, text, text, text, text, text, jsonb, numeric, numeric, numeric, jsonb, numeric, text, numeric, text) FROM PUBLIC, anon, authenticated;
 
-GRANT EXECUTE ON FUNCTION public.assert_inventory_owned_by_wholesale() TO service_role;
+DO $$
+BEGIN
+  EXECUTE format(
+    'GRANT EXECUTE ON FUNCTION public.erp_apply_product_stock_update(text, bigint, boolean, bigint) TO %I',
+    current_user
+  );
+END $$;
+GRANT EXECUTE ON FUNCTION public.assert_inventory_owned_by_wholesale() TO service_role, erp_inventory_writer;
 GRANT EXECUTE ON FUNCTION public.cutover_legacy_to_wholesale_inventory_atomic(uuid) TO service_role;
 GRANT EXECUTE ON FUNCTION public.submit_order_atomic(text, text, text, text, text, text, text, text, text, text, jsonb, numeric, numeric, numeric, jsonb, numeric, text, numeric, text) TO service_role;
 

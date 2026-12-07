@@ -1,7 +1,7 @@
 # Rollback and Recovery Strategy
 
 ## 1. Zero-Destruction Design Principle
-Migrations `001_wholesale_foundation.sql`, `002_wholesale_rpcs.sql`, and `003_wholesale_rls_and_grants.sql` are **strictly additive**:
+Migrations `001_wholesale_foundation.sql`, `002_wholesale_rpcs.sql`, `003_wholesale_rls_and_grants.sql`, and `004_phase2_review_corrections.sql` are **strictly additive**:
 - Zero legacy tables (`store_settings`, `categories`, `products`, `promotions`, `coupons`, `orders`, `store_meta`, `admin_users`, `admin_invitations`, `audit_logs`) are dropped, renamed, or truncated.
 - Legacy `numeric` pricing columns (`products.price`, `orders.total`, `store_settings.delivery_fee`) stay untouched alongside new `*_piasters` `BIGINT` columns.
 - Legacy `admin_users` roles (`CATALOG_EDITOR`, `ORDER_MANAGER`, `SUPPORT_VIEWER`) remain valid in the expanded constraint alongside the 6 wholesale roles (`OWNER`, `MANAGER`, `SALES_EMPLOYEE`, `WAREHOUSE_EMPLOYEE`, `ACCOUNTANT`, `DRIVER`).
@@ -9,18 +9,19 @@ Migrations `001_wholesale_foundation.sql`, `002_wholesale_rpcs.sql`, and `003_wh
 ## 2. Pre-Migration Backup Checklist (Before Applying to Production Supabase)
 1. Capture a full logical `pg_dump --format=custom` snapshot (or Supabase PITR checkpoint / daily backup verification).
 2. Verify row counts of all 10 legacy tables and `store_meta.owner_lock` (`primary_owner_email`, `primary_owner_uid`).
-3. Apply `001`, `002`, `003` inside a staging branch or rehearsal PostgreSQL instance first.
+3. Apply `001`, `002`, `003`, `004` inside a staging branch or rehearsal PostgreSQL instance first.
 4. Confirm zero `drift_piasters` on `customer_balances_view` and zero errors on `products` backfill.
 
 ## 3. Rollback Scenarios
 
 ### Scenario A: Migration Fails Mid-Run
-- `001_wholesale_foundation.sql` and `999_rollback_wholesale_additive.sql` wrap DDL in explicit `BEGIN ... COMMIT;` transactions. Any error rolls back atomically with zero partial schema state.
+- `001_wholesale_foundation.sql`, `004_phase2_review_corrections.sql`, and `999_rollback_wholesale_additive.sql` wrap DDL in explicit `BEGIN ... COMMIT;` transactions. Any error rolls back atomically with zero partial schema state.
 
 ### Scenario B: Issue Found Immediately After Deployment (No Live Wholesale Transactions Yet)
 1. Run `supabase/migrations/999_rollback_wholesale_additive.sql`.
 2. The script includes a **safety guard** (`ROLLBACK_ABORTED_LIVE_FINANCIAL_DATA_EXISTS`) that refuses to drop wholesale tables if `invoices`, `payments`, or `customer_ledger_transactions` contain any rows.
-3. All legacy endpoints, storefront, and existing admin dashboard continue operating normally.
+3. It cleanly drops all wholesale RPCs, `erp_apply_product_stock_update`, `guard_legacy_product_stock_writes()`, `erp_writer_*` policies, and the `erp_inventory_writer` role while leaving all legacy rows intact.
+4. All legacy endpoints, storefront, and existing admin dashboard continue operating normally.
 
 ### Scenario C: Issue Found After Live Wholesale Transactions Exist
 - **Never** drop financial tables (`invoices`, `payments`, `customer_ledger_transactions`, `returns`, `stock_movements`, `cash_register_entries`).

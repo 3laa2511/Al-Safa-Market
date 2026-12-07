@@ -572,5 +572,40 @@ describe(
       assert.equal(recon.rows[0].res.authoritativeBalancePiasters, 0);
       assert.equal(recon.rows[0].res.driftPiasters, 0);
     });
+
+    it('7. Blocks app.erp_stock_write GUC bypass, direct erp_apply_product_stock_update calls, and role escalation under service_role and authenticated', async () => {
+      const expectPgRoleReject = async (
+        roleName: 'authenticated' | 'service_role',
+        sql: string,
+        pattern: RegExp
+      ) => {
+        await conn1.query('BEGIN');
+        try {
+          await conn1.query(`SET LOCAL SESSION AUTHORIZATION ${roleName}`);
+          await conn1.query(`SELECT set_config('app.erp_stock_write', 'on', true)`);
+          await assert.rejects(conn1.query(sql), pattern);
+        } finally {
+          await conn1.query('ROLLBACK');
+        }
+      };
+
+      for (const roleName of ['authenticated', 'service_role'] as const) {
+        await expectPgRoleReject(
+          roleName,
+          `UPDATE public.products SET base_stock_quantity = 999 WHERE id = 'prod-pg-stock'`,
+          roleName === 'authenticated' ? /permission denied/ : /DIRECT_BASE_STOCK_MUTATION_FORBIDDEN/
+        );
+        await expectPgRoleReject(
+          roleName,
+          `SELECT public.erp_apply_product_stock_update('prod-pg-stock', 999, true, NULL)`,
+          /permission denied/
+        );
+        await expectPgRoleReject(
+          roleName,
+          `SET LOCAL ROLE erp_inventory_writer`,
+          /permission denied/
+        );
+      }
+    });
   }
 );

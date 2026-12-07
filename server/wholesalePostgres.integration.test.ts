@@ -696,6 +696,154 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     } finally {
       await db.exec('ROLLBACK');
     }
+
+    // 6. Adversarial Task 1 Security Tests: custom GUC bypass, direct write gate, role escalation & search_path pinning
+    await db.exec(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_user') THEN
+          CREATE ROLE app_user NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+        END IF;
+      END $$;
+      GRANT USAGE ON SCHEMA public TO app_user;
+    `);
+
+    const expectRoleRejection = async (
+      roleName: string,
+      withStockGuc: boolean,
+      fn: () => Promise<unknown>,
+      pattern: RegExp
+    ) => {
+      await db.exec('BEGIN');
+      try {
+        await db.exec(`SET LOCAL SESSION AUTHORIZATION ${roleName}`);
+        if (withStockGuc) {
+          await db.query(`SELECT set_config('app.erp_stock_write', 'on', true)`);
+        }
+        await assert.rejects(fn, pattern);
+      } finally {
+        await db.exec('ROLLBACK');
+      }
+    };
+
+    // 6a. Ordinary roles (app_user, authenticated, anon) cannot write products/orders/coupons/store_settings or bypass via app.erp_stock_write
+    for (const roleName of ['app_user', 'authenticated', 'anon'] as const) {
+      await expectRoleRejection(
+        roleName,
+        true,
+        () => db.query(`UPDATE public.products SET base_stock_quantity = 999 WHERE id = 'prod-oil'`),
+        /permission denied/
+      );
+      await expectRoleRejection(
+        roleName,
+        true,
+        () => db.query(`UPDATE public.store_settings SET inventory_write_owner = 'legacy_storefront' WHERE id = 'main'`),
+        /permission denied/
+      );
+      await expectRoleRejection(
+        roleName,
+        true,
+        () => db.query(`SELECT public.erp_apply_product_stock_update('prod-oil', 999, true, NULL)`),
+        /permission denied/
+      );
+      await expectRoleRejection(
+        roleName,
+        true,
+        () => db.exec(`SET LOCAL ROLE erp_inventory_writer`),
+        /permission denied/
+      );
+      await expectRoleRejection(
+        roleName,
+        true,
+        () => db.query(`SELECT public.adjust_stock_atomic($1::uuid, 'prod-oil', 1, 'forged', 'manual_adjustment', false, 'idem-bad-role')`, [UID_OWNER]),
+        /permission denied/
+      );
+    }
+
+    // 6b. Even service_role with SET LOCAL app.erp_stock_write = 'on' CANNOT bypass trigger, call internal write gate, or SET ROLE erp_inventory_writer
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.query(`UPDATE public.products SET base_stock_quantity = 999 WHERE id = 'prod-oil'`),
+      /DIRECT_BASE_STOCK_MUTATION_FORBIDDEN/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.query(`UPDATE public.products SET stock_quantity = 999 WHERE id = 'prod-oil'`),
+      /LEGACY_INVENTORY_WRITE_BLOCKED:wholesale_erp/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.query(`SELECT public.erp_apply_product_stock_update('prod-oil', 999, true, NULL)`),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.exec(`SET LOCAL ROLE erp_inventory_writer`),
+      /permission denied/
+    );
+
+    // 6c. Authorized service_role RPC works cleanly on both active and deactivated (is_active = false) products
+    await db.query(`UPDATE public.products SET is_active = false WHERE id = 'prod-oil'`);
+    await db.exec('BEGIN');
+    try {
+      await db.exec('SET LOCAL ROLE service_role');
+      const authAdj = await db.query<{ res: { newBaseQty: number } }>(
+        `SELECT public.adjust_stock_atomic($1::uuid, 'prod-oil', 2, 'Authorized inactive adjustment', 'manual_adjustment', false, 'idem-auth-inactive-adj') AS res`,
+        [UID_WAREHOUSE]
+      );
+      assert.equal(authAdj.rows[0].res.newBaseQty, 10);
+      await db.exec('COMMIT');
+    } catch (err) {
+      await db.exec('ROLLBACK');
+      throw err;
+    }
+    await db.query(`UPDATE public.products SET is_active = true WHERE id = 'prod-oil'`);
+
+    // 6d. Verify trigger function is SECURITY INVOKER and all SECURITY DEFINER wholesale functions pin search_path
+    const fnAudit = await db.query<{
+      proname: string;
+      prosecdef: boolean;
+      proconfig: string[] | null;
+      owner_name: string;
+    }>(
+      `SELECT p.proname, p.prosecdef, p.proconfig, pg_get_userbyid(p.proowner) AS owner_name
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public'
+         AND p.proname IN (
+           'guard_legacy_product_stock_writes',
+           'erp_apply_product_stock_update',
+           'assert_inventory_owned_by_wholesale',
+           'cutover_legacy_to_wholesale_inventory_atomic',
+           'submit_order_atomic',
+           'confirm_invoice_atomic',
+           'adjust_stock_atomic',
+           'receive_stock_purchase_atomic',
+           'cancel_confirmed_invoice_atomic',
+           'process_return_atomic'
+         )`
+    );
+    const guardFn = fnAudit.rows.find((r) => r.proname === 'guard_legacy_product_stock_writes');
+    assert.ok(guardFn);
+    assert.equal(guardFn.prosecdef, false, 'guard_legacy_product_stock_writes MUST be SECURITY INVOKER');
+    assert.ok(guardFn.proconfig?.includes('search_path=public, pg_temp'));
+
+    const writerFn = fnAudit.rows.find((r) => r.proname === 'erp_apply_product_stock_update');
+    assert.ok(writerFn);
+    assert.equal(writerFn.prosecdef, true);
+    assert.equal(writerFn.owner_name, 'erp_inventory_writer');
+    assert.ok(writerFn.proconfig?.includes('search_path=public, pg_temp'));
+
+    for (const fn of fnAudit.rows.filter((r) => r.prosecdef)) {
+      assert.ok(
+        fn.proconfig?.includes('search_path=public, pg_temp'),
+        `${fn.proname} must pin search_path=public, pg_temp`
+      );
+    }
   });
 
   it('Deliverable 7: handles concurrent invoice stock races, credit-limit races, and overpayment races safely without ledger drift', async () => {

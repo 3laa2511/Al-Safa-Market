@@ -73,6 +73,69 @@ END;
 $$;
 
 -- ----------------------------------------------------------------------------
+-- Helper 1b: Narrow Trusted Inventory Writer Role & Internal Update Gate
+-- Eliminates caller-controlled custom GUC (app.erp_stock_write) bypasses.
+-- Only SECURITY DEFINER RPCs owned by the migration role can call
+-- erp_apply_product_stock_update; public/anon/authenticated/service_role cannot.
+-- ----------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'erp_inventory_writer') THEN
+    CREATE ROLE erp_inventory_writer NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+  END IF;
+  IF current_user <> 'erp_inventory_writer' THEN
+    EXECUTE format('GRANT erp_inventory_writer TO %I', current_user);
+  END IF;
+END $$;
+
+GRANT USAGE ON SCHEMA public TO erp_inventory_writer;
+GRANT SELECT, UPDATE (base_stock_quantity, stock_quantity, is_available, purchase_cost_piasters, updated_at)
+  ON TABLE public.products TO erp_inventory_writer;
+
+DROP POLICY IF EXISTS erp_writer_select_products ON public.products;
+CREATE POLICY erp_writer_select_products
+  ON public.products FOR SELECT TO erp_inventory_writer
+  USING (true);
+
+DROP POLICY IF EXISTS erp_writer_update_products ON public.products;
+CREATE POLICY erp_writer_update_products
+  ON public.products FOR UPDATE TO erp_inventory_writer
+  USING (true)
+  WITH CHECK (true);
+
+CREATE OR REPLACE FUNCTION public.erp_apply_product_stock_update(
+  p_product_id text,
+  p_next_base_stock bigint,
+  p_is_available boolean,
+  p_purchase_cost_piasters bigint DEFAULT NULL
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  PERFORM public.assert_inventory_owned_by_wholesale();
+
+  UPDATE public.products
+  SET
+    base_stock_quantity = p_next_base_stock,
+    stock_quantity = GREATEST(0, LEAST(2147483647, p_next_base_stock))::integer,
+    is_available = p_is_available,
+    purchase_cost_piasters = COALESCE(p_purchase_cost_piasters, purchase_cost_piasters),
+    updated_at = now()
+  WHERE id = p_product_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'PRODUCT_NOT_FOUND:%', p_product_id;
+  END IF;
+END;
+$$;
+
+ALTER FUNCTION public.erp_apply_product_stock_update(text, bigint, boolean, bigint)
+  OWNER TO erp_inventory_writer;
+
+-- ----------------------------------------------------------------------------
 -- Helper 2: Reconcile Cached Customer Balance from Immutable Sub-Ledger
 -- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.reconcile_customer_balance(
@@ -407,16 +470,12 @@ BEGIN
       v_qty, v_base_qty, v_unit_cost, v_line_cost
     );
 
-    PERFORM set_config('app.erp_stock_write', 'on', true);
-    UPDATE public.products
-    SET
-      base_stock_quantity = v_new_base,
-      stock_quantity = GREATEST(0, LEAST(2147483647, v_new_base))::integer,
-      is_available = (v_new_base > 0),
-      purchase_cost_piasters = CASE WHEN v_conv = 1 THEN v_unit_cost ELSE GREATEST(0, ROUND(v_unit_cost::numeric / v_conv)::bigint) END,
-      updated_at = now()
-    WHERE id = v_prod.id;
-    PERFORM set_config('app.erp_stock_write', 'off', true);
+    PERFORM public.erp_apply_product_stock_update(
+      v_prod.id,
+      v_new_base,
+      (v_new_base > 0),
+      CASE WHEN v_conv = 1 THEN v_unit_cost ELSE GREATEST(0, ROUND(v_unit_cost::numeric / v_conv)::bigint) END
+    );
 
     INSERT INTO public.stock_movements (
       id, product_id, movement_type, quantity_delta, previous_base_qty, new_base_qty,
@@ -535,15 +594,12 @@ BEGIN
     END IF;
   END IF;
 
-  PERFORM set_config('app.erp_stock_write', 'on', true);
-  UPDATE public.products
-  SET
-    base_stock_quantity = v_new_qty,
-    stock_quantity = GREATEST(0, LEAST(2147483647, v_new_qty))::integer,
-    is_available = (v_new_qty > 0 OR COALESCE(v_settings.allow_negative_stock, false)),
-    updated_at = now()
-  WHERE id = p_product_id;
-  PERFORM set_config('app.erp_stock_write', 'off', true);
+  PERFORM public.erp_apply_product_stock_update(
+    p_product_id,
+    v_new_qty,
+    (v_new_qty > 0 OR COALESCE(v_settings.allow_negative_stock, false)),
+    NULL
+  );
 
   INSERT INTO public.stock_movements (
     id, product_id, movement_type, quantity_delta, previous_base_qty, new_base_qty,
@@ -842,15 +898,12 @@ BEGIN
         END IF;
       END IF;
 
-      PERFORM set_config('app.erp_stock_write', 'on', true);
-      UPDATE public.products
-      SET
-        base_stock_quantity = v_new_stock,
-        stock_quantity = GREATEST(0, LEAST(2147483647, v_new_stock))::integer,
-        is_available = (v_new_stock > 0 OR COALESCE(v_settings.allow_negative_stock, false)),
-        updated_at = now()
-      WHERE id = v_prod.id;
-      PERFORM set_config('app.erp_stock_write', 'off', true);
+      PERFORM public.erp_apply_product_stock_update(
+        v_prod.id,
+        v_new_stock,
+        (v_new_stock > 0 OR COALESCE(v_settings.allow_negative_stock, false)),
+        NULL
+      );
 
       v_stock_logs := v_stock_logs || jsonb_build_array(jsonb_build_object(
         'productId', v_prod.id,
@@ -1914,15 +1967,12 @@ BEGIN
       v_prev_qty := v_prod.base_stock_quantity;
       v_new_qty := v_prev_qty + v_item.restore_base_qty;
 
-      PERFORM set_config('app.erp_stock_write', 'on', true);
-      UPDATE public.products
-      SET
-        base_stock_quantity = v_new_qty,
-        stock_quantity = GREATEST(0, LEAST(2147483647, v_new_qty))::integer,
-        is_available = (v_new_qty > 0),
-        updated_at = now()
-      WHERE id = v_prod.id;
-      PERFORM set_config('app.erp_stock_write', 'off', true);
+      PERFORM public.erp_apply_product_stock_update(
+        v_prod.id,
+        v_new_qty,
+        (v_new_qty > 0),
+        NULL
+      );
 
       INSERT INTO public.stock_movements (
         id, product_id, movement_type, quantity_delta, previous_base_qty, new_base_qty,
@@ -2154,15 +2204,12 @@ BEGIN
       v_prev_qty := v_prod.base_stock_quantity;
       IF v_restore_stock THEN
         v_new_qty := v_prev_qty + v_ret_base_qty;
-        PERFORM set_config('app.erp_stock_write', 'on', true);
-        UPDATE public.products
-        SET
-          base_stock_quantity = v_new_qty,
-          stock_quantity = GREATEST(0, LEAST(2147483647, v_new_qty))::integer,
-          is_available = (v_new_qty > 0),
-          updated_at = now()
-        WHERE id = v_prod.id;
-        PERFORM set_config('app.erp_stock_write', 'off', true);
+        PERFORM public.erp_apply_product_stock_update(
+          v_prod.id,
+          v_new_qty,
+          (v_new_qty > 0),
+          NULL
+        );
 
         INSERT INTO public.stock_movements (
           id, product_id, movement_type, quantity_delta, previous_base_qty, new_base_qty,
@@ -2603,6 +2650,7 @@ $$;
 
 REVOKE ALL ON FUNCTION public.assert_erp_actor_permission(uuid, text[]) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.assert_inventory_owned_by_wholesale() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.erp_apply_product_stock_update(text, bigint, boolean, bigint) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public.reconcile_customer_balance(uuid, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.create_customer_atomic(uuid, text, text, text, text, text, text, text, bigint, integer, bigint, text, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.receive_stock_purchase_atomic(uuid, text, text, jsonb, text, text) FROM PUBLIC, anon, authenticated;
@@ -2619,8 +2667,15 @@ REVOKE ALL ON FUNCTION public.record_financial_adjustment_atomic(uuid, text, tex
 REVOKE ALL ON FUNCTION public.record_expense_atomic(uuid, text, text, bigint, text, date, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.close_cash_register_atomic(uuid, date, bigint, text) FROM PUBLIC, anon, authenticated;
 
+DO $$
+BEGIN
+  EXECUTE format(
+    'GRANT EXECUTE ON FUNCTION public.erp_apply_product_stock_update(text, bigint, boolean, bigint) TO %I',
+    current_user
+  );
+END $$;
 GRANT EXECUTE ON FUNCTION public.assert_erp_actor_permission(uuid, text[]) TO service_role;
-GRANT EXECUTE ON FUNCTION public.assert_inventory_owned_by_wholesale() TO service_role;
+GRANT EXECUTE ON FUNCTION public.assert_inventory_owned_by_wholesale() TO service_role, erp_inventory_writer;
 GRANT EXECUTE ON FUNCTION public.reconcile_customer_balance(uuid, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.create_customer_atomic(uuid, text, text, text, text, text, text, text, bigint, integer, bigint, text, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.receive_stock_purchase_atomic(uuid, text, text, jsonb, text, text) TO service_role;
