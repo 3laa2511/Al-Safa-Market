@@ -105,11 +105,7 @@ async function bootstrapRealPgSchema(client: Client, config: PgTestConnectionCon
     ON CONFLICT (id) DO NOTHING;
 
     INSERT INTO public.admin_users (uid, email, display_name, role, status) VALUES
-      ('${UID_OWNER}', 'owner@example.com', 'Owner', 'OWNER', 'active'),
-      ('${UID_SALES}', 'sales@example.com', 'Sales Rep', 'SALES_EMPLOYEE', 'active'),
-      ('${UID_WAREHOUSE}', 'warehouse@example.com', 'Warehouse', 'WAREHOUSE_EMPLOYEE', 'active'),
-      ('${UID_ACCOUNTANT}', 'accountant@example.com', 'Accountant', 'ACCOUNTANT', 'active'),
-      ('${UID_DRIVER_1}', 'driver1@example.com', 'Driver One', 'DRIVER', 'active')
+      ('${UID_OWNER}', 'owner@example.com', 'Owner', 'OWNER', 'active')
     ON CONFLICT (uid) DO NOTHING;
   `);
 
@@ -119,6 +115,13 @@ async function bootstrapRealPgSchema(client: Client, config: PgTestConnectionCon
   await client.query(MIGRATION_004);
 
   await client.query(`
+    INSERT INTO public.admin_users (uid, email, display_name, role, status) VALUES
+      ('${UID_SALES}', 'sales@example.com', 'Sales Rep', 'SALES_EMPLOYEE', 'active'),
+      ('${UID_WAREHOUSE}', 'warehouse@example.com', 'Warehouse', 'WAREHOUSE_EMPLOYEE', 'active'),
+      ('${UID_ACCOUNTANT}', 'accountant@example.com', 'Accountant', 'ACCOUNTANT', 'active'),
+      ('${UID_DRIVER_1}', 'driver1@example.com', 'Driver One', 'DRIVER', 'active')
+    ON CONFLICT (uid) DO NOTHING;
+
     INSERT INTO public.drivers (id, user_uid, full_name, phone, vehicle_info)
     VALUES ('drv-pg-1', '${UID_DRIVER_1}', 'سائق اختبار ١', '01099001122', 'نقل 100')
     ON CONFLICT (id) DO NOTHING;
