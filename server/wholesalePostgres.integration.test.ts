@@ -710,15 +710,16 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
 
     const expectRoleRejection = async (
       roleName: string,
-      withStockGuc: boolean,
+      withBypassGucs: boolean,
       fn: () => Promise<unknown>,
       pattern: RegExp
     ) => {
       await db.exec('BEGIN');
       try {
         await db.exec(`SET LOCAL SESSION AUTHORIZATION ${roleName}`);
-        if (withStockGuc) {
+        if (withBypassGucs) {
           await db.query(`SELECT set_config('app.erp_stock_write', 'on', true)`);
+          await db.query(`SELECT set_config('app.erp_ledger_write', 'on', true)`);
         }
         await assert.rejects(fn, pattern);
       } finally {
@@ -726,7 +727,13 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       }
     };
 
-    // 6a. Ordinary roles (app_user, authenticated, anon) cannot write products/orders/coupons/store_settings or bypass via app.erp_stock_write
+    const invRowRes = await db.query<{ id: string }>(
+      `SELECT id FROM public.invoices WHERE customer_id = $1 ORDER BY created_at DESC LIMIT 1`,
+      [custId]
+    );
+    const invId = invRowRes.rows[0].id;
+
+    // 6a. Ordinary roles (app_user, authenticated, anon) cannot write products/orders/coupons/store_settings/customers/invoices or bypass via custom GUCs
     for (const roleName of ['app_user', 'authenticated', 'anon'] as const) {
       await expectRoleRejection(
         roleName,
@@ -743,7 +750,37 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       await expectRoleRejection(
         roleName,
         true,
+        () => db.query(`UPDATE public.customers SET cached_balance_piasters = 0 WHERE id = $1`, [custId]),
+        /permission denied/
+      );
+      await expectRoleRejection(
+        roleName,
+        true,
+        () => db.query(`UPDATE public.invoices SET paid_piasters = 999, status = 'paid' WHERE id = $1`, [invId]),
+        /permission denied/
+      );
+      await expectRoleRejection(
+        roleName,
+        true,
+        () => db.query(`DELETE FROM public.invoices WHERE id = $1`, [invId]),
+        /permission denied/
+      );
+      await expectRoleRejection(
+        roleName,
+        true,
         () => db.query(`SELECT public.erp_apply_product_stock_update('prod-oil', 999, true, NULL)`),
+        /permission denied/
+      );
+      await expectRoleRejection(
+        roleName,
+        true,
+        () => db.query(`SELECT public.erp_apply_customer_ledger_update($1, 0, 0, 0, 0)`, [custId]),
+        /permission denied/
+      );
+      await expectRoleRejection(
+        roleName,
+        true,
+        () => db.query(`SELECT public.erp_apply_invoice_financial_update($1, 'paid', 999, 0, 0, NULL, NULL, NULL)`, [invId]),
         /permission denied/
       );
       await expectRoleRejection(
@@ -755,12 +792,24 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       await expectRoleRejection(
         roleName,
         true,
+        () => db.exec(`SET LOCAL ROLE erp_ledger_writer`),
+        /permission denied/
+      );
+      await expectRoleRejection(
+        roleName,
+        true,
         () => db.query(`SELECT public.adjust_stock_atomic($1::uuid, 'prod-oil', 1, 'forged', 'manual_adjustment', false, 'idem-bad-role')`, [UID_OWNER]),
+        /permission denied/
+      );
+      await expectRoleRejection(
+        roleName,
+        true,
+        () => db.query(`SELECT public.record_financial_adjustment_atomic($1::uuid, $2, 'credit', 100, 'forged', 'idem-bad-adj-role')`, [UID_OWNER, custId]),
         /permission denied/
       );
     }
 
-    // 6b. Even service_role with SET LOCAL app.erp_stock_write = 'on' CANNOT bypass trigger, call internal write gate, or SET ROLE erp_inventory_writer
+    // 6b. Even service_role with SET LOCAL app.erp_stock_write/app.erp_ledger_write = 'on' CANNOT bypass triggers, call internal write gates, or escalate roles
     await expectRoleRejection(
       'service_role',
       true,
@@ -776,7 +825,49 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     await expectRoleRejection(
       'service_role',
       true,
+      () => db.query(`UPDATE public.customers SET cached_balance_piasters = 0 WHERE id = $1`, [custId]),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.query(`UPDATE public.customers SET total_purchases_piasters = 0 WHERE id = $1`, [custId]),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.query(`UPDATE public.invoices SET paid_piasters = 999 WHERE id = $1`, [invId]),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.query(`UPDATE public.invoices SET status = 'paid' WHERE id = $1`, [invId]),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.query(`DELETE FROM public.invoices WHERE id = $1`, [invId]),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
       () => db.query(`SELECT public.erp_apply_product_stock_update('prod-oil', 999, true, NULL)`),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.query(`SELECT public.erp_apply_customer_ledger_update($1, 0, 0, 0, 0)`, [custId]),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.query(`SELECT public.erp_apply_invoice_financial_update($1, 'paid', 999, 0, 0, NULL, NULL, NULL)`, [invId]),
       /permission denied/
     );
     await expectRoleRejection(
@@ -785,8 +876,51 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       () => db.exec(`SET LOCAL ROLE erp_inventory_writer`),
       /permission denied/
     );
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.exec(`SET LOCAL ROLE erp_ledger_writer`),
+      /permission denied/
+    );
 
-    // 6c. Authorized service_role RPC works cleanly on both active and deactivated (is_active = false) products
+    // 6b-2. Even postgres/table-owner setting app.erp_ledger_write = 'on' hits trigger guards on direct financial mutations
+    await expectRoleRejection(
+      'postgres',
+      true,
+      () => db.query(`UPDATE public.customers SET cached_balance_piasters = 0 WHERE id = $1`, [custId]),
+      /DIRECT_BALANCE_MUTATION_FORBIDDEN/
+    );
+    await expectRoleRejection(
+      'postgres',
+      true,
+      () => db.query(`UPDATE public.invoices SET paid_piasters = 999 WHERE id = $1`, [invId]),
+      /INVOICE_DIRECT_FINANCIAL_UPDATE_FORBIDDEN/
+    );
+    await expectRoleRejection(
+      'postgres',
+      true,
+      () => db.query(`UPDATE public.invoices SET total_piasters = 999 WHERE id = $1`, [invId]),
+      /INVOICE_FINANCIAL_SNAPSHOT_IMMUTABLE/
+    );
+    await expectRoleRejection(
+      'postgres',
+      true,
+      () => db.query(`DELETE FROM public.invoices WHERE id = $1`, [invId]),
+      /INVOICE_DELETE_FORBIDDEN/
+    );
+
+    // 6c. Authorized service_role non-financial column updates & authorized stock/ledger RPCs work cleanly
+    await db.exec('BEGIN');
+    try {
+      await db.exec('SET LOCAL SESSION AUTHORIZATION service_role');
+      await db.query(`UPDATE public.customers SET notes = 'Verified wholesale customer note' WHERE id = $1`, [custId]);
+      await db.query(`UPDATE public.invoices SET notes = 'Verified gate pass note' WHERE id = $1`, [invId]);
+      await db.exec('ROLLBACK');
+    } catch (err) {
+      await db.exec('ROLLBACK');
+      throw err;
+    }
+
     await db.query(`UPDATE public.products SET is_active = false WHERE id = 'prod-oil'`);
     await db.exec('BEGIN');
     try {
@@ -796,6 +930,18 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
         [UID_WAREHOUSE]
       );
       assert.equal(authAdj.rows[0].res.newBaseQty, 10);
+
+      const authFinAdj = await db.query<{ res: { newCustomerBalancePiasters: number } }>(
+        `SELECT public.record_financial_adjustment_atomic($1::uuid, $2, 'debit', 500, 'Authorized service_role adjustment', 'idem-auth-fin-adj') AS res`,
+        [UID_ACCOUNTANT, custId]
+      );
+      assert.equal(typeof authFinAdj.rows[0].res.newCustomerBalancePiasters, 'number');
+
+      const reconAuth = await db.query<{ res: { driftPiasters: number } }>(
+        `SELECT public.reconcile_customer_balance($1::uuid, $2) AS res`,
+        [UID_ACCOUNTANT, custId]
+      );
+      assert.equal(reconAuth.rows[0].res.driftPiasters, 0);
       await db.exec('COMMIT');
     } catch (err) {
       await db.exec('ROLLBACK');
@@ -803,7 +949,8 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     }
     await db.query(`UPDATE public.products SET is_active = true WHERE id = 'prod-oil'`);
 
-    // 6d. Verify trigger function is SECURITY INVOKER and all SECURITY DEFINER wholesale functions pin search_path
+    // 6d. Verify trigger functions are SECURITY INVOKER, internal writer functions are owned by narrow writer roles,
+    //     all SECURITY DEFINER functions pin search_path, and non-owner roles have zero writer memberships
     const fnAudit = await db.query<{
       proname: string;
       prosecdef: boolean;
@@ -817,26 +964,54 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
          AND p.proname IN (
            'guard_legacy_product_stock_writes',
            'erp_apply_product_stock_update',
+           'erp_forbid_mutation',
+           'erp_guard_customer_cached_aggregates',
+           'erp_guard_invoice_mutation',
+           'erp_apply_customer_ledger_update',
+           'erp_apply_invoice_financial_update',
            'assert_inventory_owned_by_wholesale',
            'cutover_legacy_to_wholesale_inventory_atomic',
            'submit_order_atomic',
+           'reconcile_customer_balance',
+           'create_customer_atomic',
            'confirm_invoice_atomic',
+           'record_payment_atomic',
+           'reconcile_driver_cash_handover_atomic',
            'adjust_stock_atomic',
            'receive_stock_purchase_atomic',
            'cancel_confirmed_invoice_atomic',
-           'process_return_atomic'
+           'process_return_atomic',
+           'record_financial_adjustment_atomic',
+           'record_expense_atomic',
+           'close_cash_register_atomic'
          )`
     );
-    const guardFn = fnAudit.rows.find((r) => r.proname === 'guard_legacy_product_stock_writes');
-    assert.ok(guardFn);
-    assert.equal(guardFn.prosecdef, false, 'guard_legacy_product_stock_writes MUST be SECURITY INVOKER');
-    assert.ok(guardFn.proconfig?.includes('search_path=public, pg_temp'));
 
-    const writerFn = fnAudit.rows.find((r) => r.proname === 'erp_apply_product_stock_update');
-    assert.ok(writerFn);
-    assert.equal(writerFn.prosecdef, true);
-    assert.equal(writerFn.owner_name, 'erp_inventory_writer');
-    assert.ok(writerFn.proconfig?.includes('search_path=public, pg_temp'));
+    for (const trigFnName of [
+      'guard_legacy_product_stock_writes',
+      'erp_forbid_mutation',
+      'erp_guard_customer_cached_aggregates',
+      'erp_guard_invoice_mutation',
+    ]) {
+      const trigFn = fnAudit.rows.find((r) => r.proname === trigFnName);
+      assert.ok(trigFn, `${trigFnName} must exist`);
+      assert.equal(trigFn.prosecdef, false, `${trigFnName} MUST be SECURITY INVOKER`);
+      assert.ok(trigFn.proconfig?.includes('search_path=public, pg_temp'), `${trigFnName} must pin search_path`);
+    }
+
+    const stockWriterFn = fnAudit.rows.find((r) => r.proname === 'erp_apply_product_stock_update');
+    assert.ok(stockWriterFn);
+    assert.equal(stockWriterFn.prosecdef, true);
+    assert.equal(stockWriterFn.owner_name, 'erp_inventory_writer');
+    assert.ok(stockWriterFn.proconfig?.includes('search_path=public, pg_temp'));
+
+    for (const ledgerWriterFnName of ['erp_apply_customer_ledger_update', 'erp_apply_invoice_financial_update']) {
+      const lwFn = fnAudit.rows.find((r) => r.proname === ledgerWriterFnName);
+      assert.ok(lwFn, `${ledgerWriterFnName} must exist`);
+      assert.equal(lwFn.prosecdef, true);
+      assert.equal(lwFn.owner_name, 'erp_ledger_writer');
+      assert.ok(lwFn.proconfig?.includes('search_path=public, pg_temp'));
+    }
 
     for (const fn of fnAudit.rows.filter((r) => r.prosecdef)) {
       assert.ok(
@@ -844,6 +1019,31 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
         `${fn.proname} must pin search_path=public, pg_temp`
       );
     }
+
+    const roleMemAudit = await db.query<{
+      sr_inv: boolean;
+      sr_led: boolean;
+      auth_inv: boolean;
+      auth_led: boolean;
+      anon_inv: boolean;
+      anon_led: boolean;
+    }>(
+      `SELECT
+         pg_has_role('service_role', 'erp_inventory_writer', 'MEMBER') AS sr_inv,
+         pg_has_role('service_role', 'erp_ledger_writer', 'MEMBER') AS sr_led,
+         pg_has_role('authenticated', 'erp_inventory_writer', 'MEMBER') AS auth_inv,
+         pg_has_role('authenticated', 'erp_ledger_writer', 'MEMBER') AS auth_led,
+         pg_has_role('anon', 'erp_inventory_writer', 'MEMBER') AS anon_inv,
+         pg_has_role('anon', 'erp_ledger_writer', 'MEMBER') AS anon_led`
+    );
+    assert.deepEqual(roleMemAudit.rows[0], {
+      sr_inv: false,
+      sr_led: false,
+      auth_inv: false,
+      auth_led: false,
+      anon_inv: false,
+      anon_led: false,
+    });
   });
 
   it('Deliverable 7: handles concurrent invoice stock races, credit-limit races, and overpayment races safely without ledger drift', async () => {

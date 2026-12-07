@@ -573,17 +573,30 @@ describe(
       assert.equal(recon.rows[0].res.driftPiasters, 0);
     });
 
-    it('7. Blocks app.erp_stock_write GUC bypass, direct erp_apply_product_stock_update calls, and role escalation under service_role and authenticated', async () => {
+    it('7. Blocks app.erp_stock_write & app.erp_ledger_write GUC bypasses, internal writer gate calls, and role escalation under service_role and authenticated', async () => {
+      const custRes = await conn1.query<{ res: { customerId: string } }>(
+        `SELECT public.create_customer_atomic($1::uuid, 'عميل اختبار الصلاحيات', 'كمال', '01010001007', '', '', '', '', 100000, 14, 0, '', 'pg-cust-sec') AS res`,
+        [UID_ACCOUNTANT]
+      );
+      const secCustId = custRes.rows[0].res.customerId;
+      const invRes = await conn1.query<{ res: { invoiceId: string } }>(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 0, 'cash', '', '', false, '', '', NULL, 'pg-inv-sec') AS res`,
+        [UID_SALES, secCustId, JSON.stringify([{ productId: 'prod-pg-stock', quantity: 1 }])]
+      );
+      const secInvId = invRes.rows[0].res.invoiceId;
+
       const expectPgRoleReject = async (
         roleName: 'authenticated' | 'service_role',
         sql: string,
+        params: unknown[],
         pattern: RegExp
       ) => {
         await conn1.query('BEGIN');
         try {
           await conn1.query(`SET LOCAL SESSION AUTHORIZATION ${roleName}`);
           await conn1.query(`SELECT set_config('app.erp_stock_write', 'on', true)`);
-          await assert.rejects(conn1.query(sql), pattern);
+          await conn1.query(`SELECT set_config('app.erp_ledger_write', 'on', true)`);
+          await assert.rejects(conn1.query(sql, params), pattern);
         } finally {
           await conn1.query('ROLLBACK');
         }
@@ -593,18 +606,63 @@ describe(
         await expectPgRoleReject(
           roleName,
           `UPDATE public.products SET base_stock_quantity = 999 WHERE id = 'prod-pg-stock'`,
+          [],
           roleName === 'authenticated' ? /permission denied/ : /DIRECT_BASE_STOCK_MUTATION_FORBIDDEN/
         );
         await expectPgRoleReject(
           roleName,
+          `UPDATE public.customers SET cached_balance_piasters = 0 WHERE id = $1`,
+          [secCustId],
+          /permission denied/
+        );
+        await expectPgRoleReject(
+          roleName,
+          `UPDATE public.invoices SET paid_piasters = 999 WHERE id = $1`,
+          [secInvId],
+          /permission denied/
+        );
+        await expectPgRoleReject(
+          roleName,
           `SELECT public.erp_apply_product_stock_update('prod-pg-stock', 999, true, NULL)`,
+          [],
+          /permission denied/
+        );
+        await expectPgRoleReject(
+          roleName,
+          `SELECT public.erp_apply_customer_ledger_update($1, 0, 0, 0, 0)`,
+          [secCustId],
+          /permission denied/
+        );
+        await expectPgRoleReject(
+          roleName,
+          `SELECT public.erp_apply_invoice_financial_update($1, 'paid', 999, 0, 0, NULL, NULL, NULL)`,
+          [secInvId],
           /permission denied/
         );
         await expectPgRoleReject(
           roleName,
           `SET LOCAL ROLE erp_inventory_writer`,
+          [],
           /permission denied/
         );
+        await expectPgRoleReject(
+          roleName,
+          `SET LOCAL ROLE erp_ledger_writer`,
+          [],
+          /permission denied/
+        );
+      }
+
+      // Authorized non-financial update under service_role must remain allowed
+      await conn1.query('BEGIN');
+      try {
+        await conn1.query(`SET LOCAL SESSION AUTHORIZATION service_role`);
+        await conn1.query(`UPDATE public.customers SET notes = 'PG concurrency note' WHERE id = $1`, [secCustId]);
+        await conn1.query(`UPDATE public.invoices SET notes = 'PG invoice note' WHERE id = $1`, [secInvId]);
+        await conn1.query('ROLLBACK');
+      } catch (err) {
+        await conn1.query('ROLLBACK');
+        throw err;
       }
     });
   }

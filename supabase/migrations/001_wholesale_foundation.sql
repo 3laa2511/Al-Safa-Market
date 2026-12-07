@@ -724,9 +724,21 @@ CREATE TABLE IF NOT EXISTS public.cash_register_closings (
 -- 8. Immutability & Financial Integrity Triggers
 -- ----------------------------------------------------------------------------
 
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'erp_ledger_writer') THEN
+    CREATE ROLE erp_ledger_writer NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+  END IF;
+  IF current_user <> 'erp_ledger_writer' THEN
+    EXECUTE format('GRANT erp_ledger_writer TO %I', current_user);
+  END IF;
+END $$;
+
 CREATE OR REPLACE FUNCTION public.erp_forbid_mutation()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   RAISE EXCEPTION 'IMMUTABLE_LEDGER_RECORD:% cannot be modified or deleted', TG_TABLE_NAME;
@@ -758,9 +770,14 @@ CREATE TRIGGER trg_returns_immutable
   BEFORE UPDATE OR DELETE ON public.returns
   FOR EACH ROW EXECUTE FUNCTION public.erp_forbid_mutation();
 
+-- MUST remain SECURITY INVOKER so current_user reflects the actual role modifying
+-- public.customers. Only erp_apply_customer_ledger_update (owned by erp_ledger_writer)
+-- executes with current_user = 'erp_ledger_writer'. Custom GUCs have ZERO effect.
 CREATE OR REPLACE FUNCTION public.erp_guard_customer_cached_aggregates()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF (
@@ -769,7 +786,7 @@ BEGIN
     OR NEW.total_payments_piasters IS DISTINCT FROM OLD.total_payments_piasters
     OR NEW.total_returns_piasters IS DISTINCT FROM OLD.total_returns_piasters
     OR NEW.opening_balance_piasters IS DISTINCT FROM OLD.opening_balance_piasters
-  ) AND current_setting('app.erp_ledger_write', true) IS DISTINCT FROM 'on' THEN
+  ) AND current_user IS DISTINCT FROM 'erp_ledger_writer' THEN
     RAISE EXCEPTION 'DIRECT_BALANCE_MUTATION_FORBIDDEN: modify customer balances only via ledger RPCs';
   END IF;
   RETURN NEW;
@@ -781,9 +798,14 @@ CREATE TRIGGER trg_customers_guard_balance
   BEFORE UPDATE ON public.customers
   FOR EACH ROW EXECUTE FUNCTION public.erp_guard_customer_cached_aggregates();
 
+-- MUST remain SECURITY INVOKER so current_user reflects the actual role modifying
+-- public.invoices. Only erp_apply_invoice_financial_update (owned by erp_ledger_writer)
+-- executes with current_user = 'erp_ledger_writer'. Custom GUCs have ZERO effect.
 CREATE OR REPLACE FUNCTION public.erp_guard_invoice_mutation()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
@@ -810,7 +832,10 @@ BEGIN
     OR NEW.paid_piasters IS DISTINCT FROM OLD.paid_piasters
     OR NEW.returned_piasters IS DISTINCT FROM OLD.returned_piasters
     OR NEW.remaining_piasters IS DISTINCT FROM OLD.remaining_piasters
-  ) AND current_setting('app.erp_ledger_write', true) IS DISTINCT FROM 'on' THEN
+    OR NEW.cancelled_at IS DISTINCT FROM OLD.cancelled_at
+    OR NEW.cancelled_by_uid IS DISTINCT FROM OLD.cancelled_by_uid
+    OR NEW.cancellation_reason IS DISTINCT FROM OLD.cancellation_reason
+  ) AND current_user IS DISTINCT FROM 'erp_ledger_writer' THEN
     RAISE EXCEPTION 'INVOICE_DIRECT_FINANCIAL_UPDATE_FORBIDDEN';
   END IF;
 

@@ -136,6 +136,156 @@ ALTER FUNCTION public.erp_apply_product_stock_update(text, bigint, boolean, bigi
   OWNER TO erp_inventory_writer;
 
 -- ----------------------------------------------------------------------------
+-- Helper 1c: Narrow Trusted Ledger Writer Role & Internal Update Gates
+-- Eliminates caller-controlled custom GUC (app.erp_ledger_write) bypasses.
+-- Only SECURITY DEFINER RPCs owned by the migration role can call
+-- erp_apply_customer_ledger_update or erp_apply_invoice_financial_update;
+-- public/anon/authenticated/service_role cannot.
+-- ----------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'erp_ledger_writer') THEN
+    CREATE ROLE erp_ledger_writer NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+  END IF;
+  IF current_user <> 'erp_ledger_writer' THEN
+    EXECUTE format('GRANT erp_ledger_writer TO %I', current_user);
+  END IF;
+END $$;
+
+GRANT USAGE ON SCHEMA public TO erp_ledger_writer;
+GRANT SELECT, UPDATE (
+  cached_balance_piasters,
+  total_purchases_piasters,
+  total_payments_piasters,
+  total_returns_piasters,
+  updated_at
+) ON TABLE public.customers TO erp_ledger_writer;
+
+GRANT SELECT, UPDATE (
+  status,
+  paid_piasters,
+  returned_piasters,
+  remaining_piasters,
+  delivery_status,
+  cancelled_at,
+  cancelled_by_uid,
+  cancellation_reason,
+  updated_at
+) ON TABLE public.invoices TO erp_ledger_writer;
+
+CREATE OR REPLACE FUNCTION public.erp_apply_customer_ledger_update(
+  p_customer_id text,
+  p_cached_balance_piasters bigint,
+  p_total_purchases_piasters bigint DEFAULT NULL,
+  p_total_payments_piasters bigint DEFAULT NULL,
+  p_total_returns_piasters bigint DEFAULT NULL
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF COALESCE(trim(p_customer_id), '') = '' THEN
+    RAISE EXCEPTION 'INVALID_CUSTOMER_ID';
+  END IF;
+  IF p_cached_balance_piasters IS NULL
+     OR p_cached_balance_piasters < -100000000000
+     OR p_cached_balance_piasters > 100000000000 THEN
+    RAISE EXCEPTION 'INVALID_CUSTOMER_BALANCE_RANGE';
+  END IF;
+  IF p_total_purchases_piasters IS NOT NULL AND p_total_purchases_piasters < 0 THEN
+    RAISE EXCEPTION 'INVALID_TOTAL_PURCHASES';
+  END IF;
+  IF p_total_payments_piasters IS NOT NULL AND p_total_payments_piasters < 0 THEN
+    RAISE EXCEPTION 'INVALID_TOTAL_PAYMENTS';
+  END IF;
+  IF p_total_returns_piasters IS NOT NULL AND p_total_returns_piasters < 0 THEN
+    RAISE EXCEPTION 'INVALID_TOTAL_RETURNS';
+  END IF;
+
+  UPDATE public.customers
+  SET
+    cached_balance_piasters = p_cached_balance_piasters,
+    total_purchases_piasters = COALESCE(p_total_purchases_piasters, total_purchases_piasters),
+    total_payments_piasters = COALESCE(p_total_payments_piasters, total_payments_piasters),
+    total_returns_piasters = COALESCE(p_total_returns_piasters, total_returns_piasters),
+    updated_at = now()
+  WHERE id = p_customer_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'CUSTOMER_NOT_FOUND:%', p_customer_id;
+  END IF;
+END;
+$$;
+
+ALTER FUNCTION public.erp_apply_customer_ledger_update(text, bigint, bigint, bigint, bigint)
+  OWNER TO erp_ledger_writer;
+
+CREATE OR REPLACE FUNCTION public.erp_apply_invoice_financial_update(
+  p_invoice_id text,
+  p_status text,
+  p_paid_piasters bigint DEFAULT NULL,
+  p_returned_piasters bigint DEFAULT NULL,
+  p_remaining_piasters bigint DEFAULT NULL,
+  p_delivery_status text DEFAULT NULL,
+  p_cancelled_by_uid text DEFAULT NULL,
+  p_cancellation_reason text DEFAULT NULL
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF COALESCE(trim(p_invoice_id), '') = '' THEN
+    RAISE EXCEPTION 'INVALID_INVOICE_ID';
+  END IF;
+  IF p_status NOT IN ('confirmed', 'partially_paid', 'paid', 'cancelled', 'partially_returned', 'returned') THEN
+    RAISE EXCEPTION 'INVALID_INVOICE_STATUS:%', COALESCE(p_status, '<null>');
+  END IF;
+  IF p_paid_piasters IS NOT NULL AND p_paid_piasters < 0 THEN
+    RAISE EXCEPTION 'INVALID_INVOICE_PAID_AMOUNT';
+  END IF;
+  IF p_returned_piasters IS NOT NULL AND p_returned_piasters < 0 THEN
+    RAISE EXCEPTION 'INVALID_INVOICE_RETURNED_AMOUNT';
+  END IF;
+  IF p_remaining_piasters IS NOT NULL AND p_remaining_piasters < 0 THEN
+    RAISE EXCEPTION 'INVALID_INVOICE_REMAINING_AMOUNT';
+  END IF;
+  IF p_delivery_status IS NOT NULL AND p_delivery_status NOT IN ('pending', 'assigned', 'out_for_delivery', 'delivered', 'failed', 'cancelled') THEN
+    RAISE EXCEPTION 'INVALID_INVOICE_DELIVERY_STATUS';
+  END IF;
+  IF p_status = 'cancelled' AND (
+    COALESCE(trim(p_cancelled_by_uid), '') = ''
+    OR COALESCE(trim(p_cancellation_reason), '') = ''
+  ) THEN
+    RAISE EXCEPTION 'INVOICE_CANCELLATION_METADATA_REQUIRED';
+  END IF;
+
+  UPDATE public.invoices
+  SET
+    status = p_status,
+    paid_piasters = COALESCE(p_paid_piasters, paid_piasters),
+    returned_piasters = COALESCE(p_returned_piasters, returned_piasters),
+    remaining_piasters = COALESCE(p_remaining_piasters, remaining_piasters),
+    delivery_status = COALESCE(p_delivery_status, delivery_status),
+    cancelled_at = CASE WHEN p_status = 'cancelled' THEN now() ELSE cancelled_at END,
+    cancelled_by_uid = COALESCE(NULLIF(trim(p_cancelled_by_uid), ''), cancelled_by_uid),
+    cancellation_reason = COALESCE(NULLIF(trim(p_cancellation_reason), ''), cancellation_reason),
+    updated_at = now()
+  WHERE id = p_invoice_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'INVOICE_NOT_FOUND:%', p_invoice_id;
+  END IF;
+END;
+$$;
+
+ALTER FUNCTION public.erp_apply_invoice_financial_update(text, text, bigint, bigint, bigint, text, text, text)
+  OWNER TO erp_ledger_writer;
+
+-- ----------------------------------------------------------------------------
 -- Helper 2: Reconcile Cached Customer Balance from Immutable Sub-Ledger
 -- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.reconcile_customer_balance(
@@ -181,16 +331,13 @@ BEGIN
 
   v_drift := v_customer.cached_balance_piasters - v_auth_balance;
 
-  PERFORM set_config('app.erp_ledger_write', 'on', true);
-  UPDATE public.customers
-  SET
-    cached_balance_piasters = v_auth_balance,
-    total_purchases_piasters = GREATEST(0, v_total_purchases),
-    total_payments_piasters = GREATEST(0, v_total_payments),
-    total_returns_piasters = GREATEST(0, v_total_returns),
-    updated_at = now()
-  WHERE id = p_customer_id;
-  PERFORM set_config('app.erp_ledger_write', 'off', true);
+  PERFORM public.erp_apply_customer_ledger_update(
+    p_customer_id,
+    v_auth_balance,
+    GREATEST(0, v_total_purchases),
+    GREATEST(0, v_total_payments),
+    GREATEST(0, v_total_returns)
+  );
 
   IF v_drift <> 0 THEN
     INSERT INTO public.audit_logs (
@@ -1080,16 +1227,14 @@ BEGIN
     WHERE id = p_sales_order_id;
   END IF;
 
-  -- Synchronize customer cached aggregates cleanly via guarded flag
-  PERFORM set_config('app.erp_ledger_write', 'on', true);
-  UPDATE public.customers
-  SET
-    cached_balance_piasters = v_auth_balance + v_remaining,
-    total_purchases_piasters = total_purchases_piasters + v_total,
-    total_payments_piasters = total_payments_piasters + v_upfront,
-    updated_at = now()
-  WHERE id = p_customer_id;
-  PERFORM set_config('app.erp_ledger_write', 'off', true);
+  -- Synchronize customer cached aggregates cleanly via internal role gate
+  PERFORM public.erp_apply_customer_ledger_update(
+    p_customer_id,
+    v_auth_balance + v_remaining,
+    v_customer.total_purchases_piasters + v_total,
+    v_customer.total_payments_piasters + v_upfront,
+    NULL
+  );
 
   INSERT INTO public.audit_logs (
     id, actor_uid, actor_email, actor_role, action, target_type, target_id, summary, metadata
@@ -1223,15 +1368,16 @@ BEGIN
       ELSE 'partially_paid'
     END;
 
-    PERFORM set_config('app.erp_ledger_write', 'on', true);
-    UPDATE public.invoices
-    SET
-      paid_piasters = v_new_paid,
-      remaining_piasters = v_new_remaining,
-      status = v_new_inv_status,
-      updated_at = now()
-    WHERE id = v_invoice.id;
-    PERFORM set_config('app.erp_ledger_write', 'off', true);
+    PERFORM public.erp_apply_invoice_financial_update(
+      v_invoice.id,
+      v_new_inv_status,
+      v_new_paid,
+      NULL,
+      v_new_remaining,
+      NULL,
+      NULL,
+      NULL
+    );
   END IF;
 
   v_payment_id := 'pay-' || gen_random_uuid()::text;
@@ -1268,14 +1414,13 @@ BEGIN
     );
   END IF;
 
-  PERFORM set_config('app.erp_ledger_write', 'on', true);
-  UPDATE public.customers
-  SET
-    cached_balance_piasters = v_auth_balance - p_amount_piasters,
-    total_payments_piasters = total_payments_piasters + p_amount_piasters,
-    updated_at = now()
-  WHERE id = p_customer_id;
-  PERFORM set_config('app.erp_ledger_write', 'off', true);
+  PERFORM public.erp_apply_customer_ledger_update(
+    p_customer_id,
+    v_auth_balance - p_amount_piasters,
+    NULL,
+    v_customer.total_payments_piasters + p_amount_piasters,
+    NULL
+  );
 
   INSERT INTO public.audit_logs (
     id, actor_uid, actor_email, actor_role, action, target_type, target_id, summary, metadata
@@ -1800,19 +1945,20 @@ BEGIN
     v_new_paid := v_invoice.paid_piasters + v_alloc_amt;
     v_new_remaining := v_invoice.remaining_piasters - v_alloc_amt;
 
-    PERFORM set_config('app.erp_ledger_write', 'on', true);
-    UPDATE public.invoices
-    SET
-      paid_piasters = v_new_paid,
-      remaining_piasters = v_new_remaining,
-      status = CASE
+    PERFORM public.erp_apply_invoice_financial_update(
+      v_invoice.id,
+      CASE
         WHEN v_new_remaining = 0 AND v_invoice.returned_piasters = 0 THEN 'paid'
         WHEN v_invoice.returned_piasters > 0 THEN v_invoice.status
         ELSE 'partially_paid'
       END,
-      updated_at = now()
-    WHERE id = v_invoice.id;
-    PERFORM set_config('app.erp_ledger_write', 'off', true);
+      v_new_paid,
+      NULL,
+      v_new_remaining,
+      NULL,
+      NULL,
+      NULL
+    );
 
     v_payment_id := 'pay-' || gen_random_uuid()::text;
     v_payment_number := 'PAY-' || to_char(now(), 'YYYYMM') || '-' || lpad(nextval('public.payment_number_seq')::text, 6, '0');
@@ -1842,14 +1988,13 @@ BEGIN
     FROM public.customer_ledger_transactions
     WHERE customer_id = v_delivery.customer_id;
 
-    PERFORM set_config('app.erp_ledger_write', 'on', true);
-    UPDATE public.customers
-    SET
-      cached_balance_piasters = v_auth_balance,
-      total_payments_piasters = total_payments_piasters + v_alloc_amt,
-      updated_at = now()
-    WHERE id = v_delivery.customer_id;
-    PERFORM set_config('app.erp_ledger_write', 'off', true);
+    PERFORM public.erp_apply_customer_ledger_update(
+      v_delivery.customer_id,
+      v_auth_balance,
+      NULL,
+      v_customer.total_payments_piasters + v_alloc_amt,
+      NULL
+    );
   END LOOP;
 
   INSERT INTO public.audit_logs (
@@ -2000,30 +2145,29 @@ BEGIN
     );
   END IF;
 
-  PERFORM set_config('app.erp_ledger_write', 'on', true);
-  UPDATE public.invoices
-  SET
-    status = 'cancelled',
-    delivery_status = 'cancelled',
-    remaining_piasters = 0,
-    cancelled_at = now(),
-    cancelled_by_uid = v_actor.uid::text,
-    cancellation_reason = trim(p_reason),
-    updated_at = now()
-  WHERE id = v_invoice.id;
+  PERFORM public.erp_apply_invoice_financial_update(
+    v_invoice.id,
+    'cancelled',
+    NULL,
+    NULL,
+    0,
+    'cancelled',
+    v_actor.uid::text,
+    trim(p_reason)
+  );
 
   SELECT COALESCE(SUM(debit_piasters - credit_piasters), 0)::bigint
   INTO v_auth_balance
   FROM public.customer_ledger_transactions
   WHERE customer_id = v_invoice.customer_id;
 
-  UPDATE public.customers
-  SET
-    cached_balance_piasters = v_auth_balance,
-    total_purchases_piasters = GREATEST(0, total_purchases_piasters - v_invoice.total_piasters),
-    updated_at = now()
-  WHERE id = v_invoice.customer_id;
-  PERFORM set_config('app.erp_ledger_write', 'off', true);
+  PERFORM public.erp_apply_customer_ledger_update(
+    v_invoice.customer_id,
+    v_auth_balance,
+    GREATEST(0, v_customer.total_purchases_piasters - v_invoice.total_piasters),
+    NULL,
+    NULL
+  );
 
   INSERT INTO public.audit_logs (
     id, actor_uid, actor_email, actor_role, action, target_type, target_id, summary, metadata
@@ -2342,27 +2486,29 @@ BEGIN
   v_new_remaining := GREATEST(0, v_invoice.total_piasters - v_invoice.paid_piasters - (v_invoice.returned_piasters + v_total_refund));
   v_new_inv_status := CASE WHEN v_unreturned_count = 0 THEN 'returned' ELSE 'partially_returned' END;
 
-  PERFORM set_config('app.erp_ledger_write', 'on', true);
-  UPDATE public.invoices
-  SET
-    returned_piasters = returned_piasters + v_total_refund,
-    remaining_piasters = v_new_remaining,
-    status = v_new_inv_status,
-    updated_at = now()
-  WHERE id = v_invoice.id;
+  PERFORM public.erp_apply_invoice_financial_update(
+    v_invoice.id,
+    v_new_inv_status,
+    NULL,
+    v_invoice.returned_piasters + v_total_refund,
+    v_new_remaining,
+    NULL,
+    NULL,
+    NULL
+  );
 
   SELECT COALESCE(SUM(debit_piasters - credit_piasters), 0)::bigint
   INTO v_auth_balance
   FROM public.customer_ledger_transactions
   WHERE customer_id = v_invoice.customer_id;
 
-  UPDATE public.customers
-  SET
-    cached_balance_piasters = v_auth_balance,
-    total_returns_piasters = total_returns_piasters + v_total_refund,
-    updated_at = now()
-  WHERE id = v_invoice.customer_id;
-  PERFORM set_config('app.erp_ledger_write', 'off', true);
+  PERFORM public.erp_apply_customer_ledger_update(
+    v_invoice.customer_id,
+    v_auth_balance,
+    NULL,
+    NULL,
+    v_customer.total_returns_piasters + v_total_refund
+  );
 
   INSERT INTO public.audit_logs (
     id, actor_uid, actor_email, actor_role, action, target_type, target_id, summary, metadata
@@ -2465,11 +2611,13 @@ BEGIN
   FROM public.customer_ledger_transactions
   WHERE customer_id = p_customer_id;
 
-  PERFORM set_config('app.erp_ledger_write', 'on', true);
-  UPDATE public.customers
-  SET cached_balance_piasters = v_auth_balance, updated_at = now()
-  WHERE id = p_customer_id;
-  PERFORM set_config('app.erp_ledger_write', 'off', true);
+  PERFORM public.erp_apply_customer_ledger_update(
+    p_customer_id,
+    v_auth_balance,
+    NULL,
+    NULL,
+    NULL
+  );
 
   INSERT INTO public.audit_logs (
     id, actor_uid, actor_email, actor_role, action, target_type, target_id, summary, metadata
@@ -2651,6 +2799,8 @@ $$;
 REVOKE ALL ON FUNCTION public.assert_erp_actor_permission(uuid, text[]) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.assert_inventory_owned_by_wholesale() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.erp_apply_product_stock_update(text, bigint, boolean, bigint) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.erp_apply_customer_ledger_update(text, bigint, bigint, bigint, bigint) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.erp_apply_invoice_financial_update(text, text, bigint, bigint, bigint, text, text, text) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public.reconcile_customer_balance(uuid, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.create_customer_atomic(uuid, text, text, text, text, text, text, text, bigint, integer, bigint, text, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.receive_stock_purchase_atomic(uuid, text, text, jsonb, text, text) FROM PUBLIC, anon, authenticated;
@@ -2671,6 +2821,14 @@ DO $$
 BEGIN
   EXECUTE format(
     'GRANT EXECUTE ON FUNCTION public.erp_apply_product_stock_update(text, bigint, boolean, bigint) TO %I',
+    current_user
+  );
+  EXECUTE format(
+    'GRANT EXECUTE ON FUNCTION public.erp_apply_customer_ledger_update(text, bigint, bigint, bigint, bigint) TO %I',
+    current_user
+  );
+  EXECUTE format(
+    'GRANT EXECUTE ON FUNCTION public.erp_apply_invoice_financial_update(text, text, bigint, bigint, bigint, text, text, text) TO %I',
     current_user
   );
 END $$;

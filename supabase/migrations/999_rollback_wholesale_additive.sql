@@ -47,6 +47,8 @@ DROP FUNCTION IF EXISTS public.create_customer_atomic(uuid, text, text, text, te
 DROP FUNCTION IF EXISTS public.reconcile_customer_balance(uuid, text);
 DROP FUNCTION IF EXISTS public.cutover_legacy_to_wholesale_inventory_atomic(uuid);
 DROP FUNCTION IF EXISTS public.erp_apply_product_stock_update(text, bigint, boolean, bigint);
+DROP FUNCTION IF EXISTS public.erp_apply_invoice_financial_update(text, text, bigint, bigint, bigint, text, text, text);
+DROP FUNCTION IF EXISTS public.erp_apply_customer_ledger_update(text, bigint, bigint, bigint, bigint);
 DROP FUNCTION IF EXISTS public.assert_inventory_owned_by_wholesale();
 DROP FUNCTION IF EXISTS public.assert_erp_actor_permission(uuid, text[]);
 
@@ -78,7 +80,7 @@ DROP TABLE IF EXISTS public.stock_purchases;
 DROP TABLE IF EXISTS public.product_units;
 DROP TABLE IF EXISTS public.erp_idempotency_keys;
 
--- 4. Drop RLS Role Helper, Trigger Functions, & Inventory Writer Role
+-- 4. Drop RLS Role Helper, Trigger Functions, & Internal Writer Roles
 DROP POLICY IF EXISTS erp_writer_select_products ON public.products;
 DROP POLICY IF EXISTS erp_writer_update_products ON public.products;
 DROP TRIGGER IF EXISTS trg_guard_products_inventory_owner ON public.products;
@@ -94,6 +96,10 @@ BEGIN
     REVOKE ALL ON TABLE public.products FROM erp_inventory_writer;
     REVOKE ALL ON SCHEMA public FROM erp_inventory_writer;
     DROP ROLE erp_inventory_writer;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'erp_ledger_writer') THEN
+    REVOKE ALL ON SCHEMA public FROM erp_ledger_writer;
+    DROP ROLE erp_ledger_writer;
   END IF;
 END $$;
 

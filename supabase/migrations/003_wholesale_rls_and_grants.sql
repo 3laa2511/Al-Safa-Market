@@ -114,6 +114,41 @@ TO authenticated;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
 
+-- Narrow service_role privileges on financial/ledger-protected tables:
+-- service_role retains UPDATE on non-financial profile/delivery fields only,
+-- while balance/financial columns must go through audited SECURITY DEFINER RPCs.
+REVOKE UPDATE, DELETE ON TABLE public.customers FROM service_role;
+GRANT UPDATE (
+  shop_name, owner_name, phone, whatsapp, address, delivery_area, tax_number,
+  credit_limit_piasters, payment_terms_days, is_active, notes, updated_at
+) ON TABLE public.customers TO service_role;
+
+REVOKE UPDATE, DELETE ON TABLE public.invoices FROM service_role;
+GRANT UPDATE (delivery_status, notes, updated_at) ON TABLE public.invoices TO service_role;
+
+-- RLS policies for narrow erp_ledger_writer internal role (NOSUPERUSER, no BYPASSRLS)
+DROP POLICY IF EXISTS erp_ledger_writer_select_customers ON public.customers;
+CREATE POLICY erp_ledger_writer_select_customers
+  ON public.customers FOR SELECT TO erp_ledger_writer
+  USING (true);
+
+DROP POLICY IF EXISTS erp_ledger_writer_update_customers ON public.customers;
+CREATE POLICY erp_ledger_writer_update_customers
+  ON public.customers FOR UPDATE TO erp_ledger_writer
+  USING (true)
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS erp_ledger_writer_select_invoices ON public.invoices;
+CREATE POLICY erp_ledger_writer_select_invoices
+  ON public.invoices FOR SELECT TO erp_ledger_writer
+  USING (true);
+
+DROP POLICY IF EXISTS erp_ledger_writer_update_invoices ON public.invoices;
+CREATE POLICY erp_ledger_writer_update_invoices
+  ON public.invoices FOR UPDATE TO erp_ledger_writer
+  USING (true)
+  WITH CHECK (true);
+
 -- ----------------------------------------------------------------------------
 -- Scoped Read Policies for Active Authenticated ERP Staff
 -- ----------------------------------------------------------------------------

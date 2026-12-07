@@ -420,11 +420,31 @@ REVOKE INSERT, UPDATE, DELETE ON TABLE
   public.products,
   public.store_settings,
   public.orders,
-  public.coupons
+  public.coupons,
+  public.customers,
+  public.invoices,
+  public.customer_ledger_transactions,
+  public.stock_movements,
+  public.payments,
+  public.returns,
+  public.cash_register_entries
 FROM PUBLIC, anon, authenticated;
+
+-- Narrow service_role privileges on customers & invoices so financial/balance
+-- columns cannot be directly altered outside erp_ledger_writer functions.
+REVOKE UPDATE, DELETE ON TABLE public.customers FROM service_role;
+GRANT UPDATE (
+  shop_name, owner_name, phone, whatsapp, address, delivery_area, tax_number,
+  credit_limit_piasters, payment_terms_days, is_active, notes, updated_at
+) ON TABLE public.customers TO service_role;
+
+REVOKE UPDATE, DELETE ON TABLE public.invoices FROM service_role;
+GRANT UPDATE (delivery_status, notes, updated_at) ON TABLE public.invoices TO service_role;
 
 REVOKE ALL ON FUNCTION public.assert_inventory_owned_by_wholesale() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.erp_apply_product_stock_update(text, bigint, boolean, bigint) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.erp_apply_customer_ledger_update(text, bigint, bigint, bigint, bigint) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.erp_apply_invoice_financial_update(text, text, bigint, bigint, bigint, text, text, text) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public.cutover_legacy_to_wholesale_inventory_atomic(uuid) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.submit_order_atomic(text, text, text, text, text, text, text, text, text, text, jsonb, numeric, numeric, numeric, jsonb, numeric, text, numeric, text) FROM PUBLIC, anon, authenticated;
 
@@ -432,6 +452,14 @@ DO $$
 BEGIN
   EXECUTE format(
     'GRANT EXECUTE ON FUNCTION public.erp_apply_product_stock_update(text, bigint, boolean, bigint) TO %I',
+    current_user
+  );
+  EXECUTE format(
+    'GRANT EXECUTE ON FUNCTION public.erp_apply_customer_ledger_update(text, bigint, bigint, bigint, bigint) TO %I',
+    current_user
+  );
+  EXECUTE format(
+    'GRANT EXECUTE ON FUNCTION public.erp_apply_invoice_financial_update(text, text, bigint, bigint, bigint, text, text, text) TO %I',
     current_user
   );
 END $$;

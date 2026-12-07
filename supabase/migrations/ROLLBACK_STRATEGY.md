@@ -20,7 +20,7 @@ Migrations `001_wholesale_foundation.sql`, `002_wholesale_rpcs.sql`, `003_wholes
 ### Scenario B: Issue Found Immediately After Deployment (No Live Wholesale Transactions Yet)
 1. Run `supabase/migrations/999_rollback_wholesale_additive.sql`.
 2. The script includes a **safety guard** (`ROLLBACK_ABORTED_LIVE_FINANCIAL_DATA_EXISTS`) that refuses to drop wholesale tables if `invoices`, `payments`, or `customer_ledger_transactions` contain any rows.
-3. It cleanly drops all wholesale RPCs, `erp_apply_product_stock_update`, `guard_legacy_product_stock_writes()`, `erp_writer_*` policies, and the `erp_inventory_writer` role while leaving all legacy rows intact.
+3. It cleanly drops all wholesale RPCs, internal writer gates (`erp_apply_product_stock_update`, `erp_apply_customer_ledger_update`, `erp_apply_invoice_financial_update`), `guard_legacy_product_stock_writes()`, ledger/invoice trigger guards (`erp_guard_invoice_mutation()`, `erp_guard_customer_cached_aggregates()`, `erp_forbid_mutation()`), `erp_writer_*` / `erp_ledger_writer_*` policies, and the `erp_inventory_writer` and `erp_ledger_writer` roles while leaving all legacy rows intact.
 4. All legacy endpoints, storefront, and existing admin dashboard continue operating normally.
 
 ### Scenario C: Issue Found After Live Wholesale Transactions Exist
