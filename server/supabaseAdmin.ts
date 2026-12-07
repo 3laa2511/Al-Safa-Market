@@ -419,21 +419,33 @@ export function mapAuditLogRow(row: Record<string, unknown>): AuditLogEntry {
   };
 }
 
+export interface WriteAuditLogInput {
+  actorUid: string;
+  actorEmail: string;
+  actorRole: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  summary: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface WriteAuditLogOptions {
+  critical?: boolean;
+  allowLegacyPre005Fallback?: boolean;
+}
+
 export async function writeAuditLog(
-  supabase: SupabaseClient,
-  input: {
-    actorUid: string;
-    actorEmail: string;
-    actorRole: string;
-    action: string;
-    targetType: string;
-    targetId: string;
-    summary: string;
-    metadata?: Record<string, unknown>;
-  }
+  supabase: Pick<SupabaseClient, 'rpc' | 'from'>,
+  input: WriteAuditLogInput,
+  options?: WriteAuditLogOptions
 ): Promise<void> {
+  const critical = options?.critical ?? true;
+  const allowLegacyPre005Fallback =
+    options?.allowLegacyPre005Fallback ?? process.env.ALLOW_LEGACY_PRE_005_AUDIT_FALLBACK === 'true';
   const summary = input.summary.slice(0, 300);
   const metadata = input.metadata ?? {};
+
   const { error } = await supabase.rpc('write_audit_log_atomic', {
     p_actor_uid: input.actorUid,
     p_actor_email: input.actorEmail,
@@ -444,26 +456,65 @@ export async function writeAuditLog(
     p_summary: summary,
     p_metadata: metadata,
   });
-  if (error) {
-    // Backward-safe fallback if Migration 005 has not been applied to a pre-005 database
-    const msg = error.message || '';
-    if (msg.includes('write_audit_log_atomic') || error.code === 'PGRST202' || error.code === '42883') {
-      const { error: fallbackError } = await supabase.from('audit_logs').insert({
-        id: makeSafeId('audit'),
-        actor_uid: input.actorUid,
-        actor_email: input.actorEmail,
-        actor_role: input.actorRole,
-        action: input.action,
-        target_type: input.targetType,
-        target_id: input.targetId,
-        summary,
-        metadata,
-      });
-      if (fallbackError) {
-        console.warn('Audit log write skipped:', fallbackError.message);
-      }
+
+  if (!error) {
+    return;
+  }
+
+  const errCode = String((error as { code?: string }).code || '');
+  const errMsg = String((error as { message?: string }).message || 'Unknown audit log error');
+  const isMissingRpcOrStaleCache = errCode === 'PGRST202' || errCode === '42883';
+
+  if (allowLegacyPre005Fallback && isMissingRpcOrStaleCache) {
+    const { error: fallbackError } = await supabase.from('audit_logs').insert({
+      id: makeSafeId('audit'),
+      actor_uid: input.actorUid,
+      actor_email: input.actorEmail,
+      actor_role: input.actorRole,
+      action: input.action,
+      target_type: input.targetType,
+      target_id: input.targetId,
+      summary,
+      metadata,
+    });
+    if (!fallbackError) {
       return;
     }
-    console.warn('Audit log write skipped:', error.message);
+    const fbCode = String((fallbackError as { code?: string }).code || '');
+    const fbMsg = String((fallbackError as { message?: string }).message || 'Fallback insert failed');
+    console.error('[writeAuditLog] Legacy audit_logs fallback failed:', {
+      code: fbCode,
+      message: fbMsg,
+      action: input.action,
+    });
+    if (critical) {
+      throw new ApiError(500, 'AUDIT_LOG_FAILED', `Audit log write failed: ${fbMsg}`);
+    }
+    return;
+  }
+
+  if (errCode === 'PGRST202') {
+    console.error('[writeAuditLog] PostgREST schema cache stale for write_audit_log_atomic:', {
+      code: errCode,
+      message: errMsg,
+      action: input.action,
+    });
+    if (critical) {
+      throw new ApiError(
+        503,
+        'AUDIT_SCHEMA_CACHE_STALE',
+        "Audit RPC is missing from schema cache (PGRST202). Run NOTIFY pgrst, 'reload schema'; after applying migrations."
+      );
+    }
+    return;
+  }
+
+  console.error('[writeAuditLog] write_audit_log_atomic failed:', {
+    code: errCode,
+    message: errMsg,
+    action: input.action,
+  });
+  if (critical) {
+    throw new ApiError(500, 'AUDIT_LOG_FAILED', `Audit log write failed: ${errMsg}`);
   }
 }

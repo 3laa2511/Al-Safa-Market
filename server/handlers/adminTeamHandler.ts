@@ -64,15 +64,19 @@ export async function handleAdminTeam(req: ApiRequest, res: ApiResponse): Promis
 
       if (error) throw new ApiError(500, 'INVITE_CREATE_FAILED', error.message);
 
-      await writeAuditLog(supabase, {
-        actorUid: actor.uid,
-        actorEmail: actor.email,
-        actorRole: actor.role,
-        action: 'ADMIN_INVITED',
-        targetType: 'admin_invitations',
-        targetId: invitationId,
-        summary: `Invited ${targetEmail} as ${role}`,
-      });
+      await writeAuditLog(
+        supabase,
+        {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: 'ADMIN_INVITED',
+          targetType: 'admin_invitations',
+          targetId: invitationId,
+          summary: `Invited ${targetEmail} as ${role}`,
+        },
+        { critical: true }
+      );
 
       res.status(200).json({ invitationId });
       return;
@@ -134,15 +138,19 @@ export async function handleAdminTeam(req: ApiRequest, res: ApiResponse): Promis
 
       if (updateErr) throw new ApiError(500, 'ADMIN_UPDATE_FAILED', updateErr.message);
 
-      await writeAuditLog(supabase, {
-        actorUid: actor.uid,
-        actorEmail: actor.email,
-        actorRole: actor.role,
-        action: 'ADMIN_ROLE_UPDATED',
-        targetType: 'admin_users',
-        targetId: fullCheck.targetUid,
-        summary: `Updated ${targetRow.email} -> ${fullCheck.role} (${fullCheck.status})`,
-      });
+      await writeAuditLog(
+        supabase,
+        {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: 'ADMIN_ROLE_UPDATED',
+          targetType: 'admin_users',
+          targetId: fullCheck.targetUid,
+          summary: `Updated ${targetRow.email} -> ${fullCheck.role} (${fullCheck.status})`,
+        },
+        { critical: true }
+      );
 
       res.status(200).json({ ok: true });
       return;
@@ -183,15 +191,19 @@ export async function handleAdminTeam(req: ApiRequest, res: ApiResponse): Promis
           .eq('id', preCheck.id);
         if (revErr) throw new ApiError(500, 'INVITE_REVOKE_FAILED', revErr.message);
 
-        await writeAuditLog(supabase, {
-          actorUid: actor.uid,
-          actorEmail: actor.email,
-          actorRole: actor.role,
-          action: 'ADMIN_INVITE_REVOKED',
-          targetType: 'admin_invitations',
-          targetId: preCheck.id,
-          summary: `Revoked admin invitation ${preCheck.id}`,
-        });
+        await writeAuditLog(
+          supabase,
+          {
+            actorUid: actor.uid,
+            actorEmail: actor.email,
+            actorRole: actor.role,
+            action: 'ADMIN_INVITE_REVOKED',
+            targetType: 'admin_invitations',
+            targetId: preCheck.id,
+            summary: `Revoked admin invitation ${preCheck.id}`,
+          },
+          { critical: true }
+        );
 
         res.status(200).json({ ok: true });
         return;
@@ -225,15 +237,19 @@ export async function handleAdminTeam(req: ApiRequest, res: ApiResponse): Promis
 
       if (revUserErr) throw new ApiError(500, 'ADMIN_REVOKE_FAILED', revUserErr.message);
 
-      await writeAuditLog(supabase, {
-        actorUid: actor.uid,
-        actorEmail: actor.email,
-        actorRole: actor.role,
-        action: 'ADMIN_ACCESS_REVOKED',
-        targetType: 'admin_users',
-        targetId: preCheck.id,
-        summary: `Revoked access for ${userRow.email}`,
-      });
+      await writeAuditLog(
+        supabase,
+        {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: 'ADMIN_ACCESS_REVOKED',
+          targetType: 'admin_users',
+          targetId: preCheck.id,
+          summary: `Revoked access for ${userRow.email}`,
+        },
+        { critical: true }
+      );
 
       res.status(200).json({ ok: true });
     }

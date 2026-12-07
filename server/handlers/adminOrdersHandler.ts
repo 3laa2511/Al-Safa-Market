@@ -70,15 +70,19 @@ export async function handleAdminOrders(req: ApiRequest, res: ApiResponse): Prom
 
     if (updateErr) throw new ApiError(500, 'ORDER_UPDATE_FAILED', updateErr.message);
 
-    await writeAuditLog(supabase, {
-      actorUid: admin.uid,
-      actorEmail: admin.email,
-      actorRole: admin.role,
-      action: 'ORDER_STATUS_UPDATED',
-      targetType: 'orders',
-      targetId: orderId,
-      summary: `Order ${orderRow.order_number} -> ${nextStatus}`,
-    });
+    await writeAuditLog(
+      supabase,
+      {
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        actorRole: admin.role,
+        action: 'ORDER_STATUS_UPDATED',
+        targetType: 'orders',
+        targetId: orderId,
+        summary: `Order ${orderRow.order_number} -> ${nextStatus}`,
+      },
+      { critical: true }
+    );
 
     res.status(200).json({ ok: true });
   } catch (err) {

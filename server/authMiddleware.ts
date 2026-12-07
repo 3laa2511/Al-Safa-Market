@@ -95,15 +95,19 @@ async function resolveOrBootstrapPrimaryOwner(
         throw new ApiError(403, 'PRIMARY_OWNER_UID_MISMATCH', 'Primary owner already locked to another UID.');
       }
     } else {
-      await writeAuditLog(supabase, {
-        actorUid: uid,
-        actorEmail: email,
-        actorRole: 'OWNER',
-        action: 'OWNER_BOOTSTRAPPED',
-        targetType: 'admin_users',
-        targetId: uid,
-        summary: `Primary owner ${email} initialized and pinned (one-time lock)`,
-      });
+      await writeAuditLog(
+        supabase,
+        {
+          actorUid: uid,
+          actorEmail: email,
+          actorRole: 'OWNER',
+          action: 'OWNER_BOOTSTRAPPED',
+          targetType: 'admin_users',
+          targetId: uid,
+          summary: `Primary owner ${email} initialized and pinned (one-time lock)`,
+        },
+        { critical: true }
+      );
     }
   }
 
@@ -216,15 +220,19 @@ async function acceptMatchingPendingInvitation(
       throw new ApiError(500, 'ADMIN_ACTIVATION_FAILED', upsertErr.message);
     }
 
-    await writeAuditLog(supabase, {
-      actorUid: params.uid,
-      actorEmail: params.email,
-      actorRole: acceptedRole,
-      action: 'ADMIN_INVITATION_ACCEPTED',
-      targetType: 'admin_users',
-      targetId: params.uid,
-      summary: `${params.email} accepted role ${acceptedRole}`,
-    });
+    await writeAuditLog(
+      supabase,
+      {
+        actorUid: params.uid,
+        actorEmail: params.email,
+        actorRole: acceptedRole,
+        action: 'ADMIN_INVITATION_ACCEPTED',
+        targetType: 'admin_users',
+        targetId: params.uid,
+        summary: `${params.email} accepted role ${acceptedRole}`,
+      },
+      { critical: true }
+    );
 
     return {
       role: acceptedRole,

@@ -30,6 +30,15 @@ BEGIN
 END $$;
 
 -- 1. Drop Wholesale RPCs
+DROP FUNCTION IF EXISTS public.deactivate_product_unit_atomic(uuid, text, text, text);
+DROP FUNCTION IF EXISTS public.upsert_product_unit_atomic(uuid, text, text, text, integer, bigint, text, boolean, boolean, text, text);
+DROP FUNCTION IF EXISTS public.deactivate_customer_price_atomic(uuid, text, text, text);
+DROP FUNCTION IF EXISTS public.upsert_customer_price_atomic(uuid, text, text, text, bigint, boolean, text, text);
+DROP FUNCTION IF EXISTS public.upsert_driver_atomic(uuid, text, uuid, text, text, text, boolean, boolean, text, text);
+DROP FUNCTION IF EXISTS public.update_customer_credit_terms_atomic(uuid, text, bigint, integer, text, text);
+DROP FUNCTION IF EXISTS public.cancel_sales_order_atomic(uuid, text, text, text);
+DROP FUNCTION IF EXISTS public.update_sales_order_atomic(uuid, text, jsonb, integer, bigint, text, text, text, text);
+DROP FUNCTION IF EXISTS public.create_sales_order_atomic(uuid, text, jsonb, integer, bigint, text, text, text, text);
 DROP FUNCTION IF EXISTS public.write_audit_log_atomic(text, text, text, text, text, text, text, jsonb);
 DROP FUNCTION IF EXISTS public.close_cash_register_atomic(uuid, date, bigint, text);
 DROP FUNCTION IF EXISTS public.record_expense_atomic(uuid, text, text, bigint, text, date, text);
@@ -47,6 +56,16 @@ DROP FUNCTION IF EXISTS public.receive_stock_purchase_atomic(uuid, text, text, j
 DROP FUNCTION IF EXISTS public.create_customer_atomic(uuid, text, text, text, text, text, text, text, bigint, integer, bigint, text, text);
 DROP FUNCTION IF EXISTS public.reconcile_customer_balance(uuid, text);
 DROP FUNCTION IF EXISTS public.cutover_legacy_to_wholesale_inventory_atomic(uuid);
+DROP FUNCTION IF EXISTS public.erp_apply_product_unit_deactivate(text);
+DROP FUNCTION IF EXISTS public.erp_apply_product_unit_upsert(text, text, text, text, integer, bigint, text, boolean, boolean);
+DROP FUNCTION IF EXISTS public.erp_apply_customer_price_deactivate(text, text);
+DROP FUNCTION IF EXISTS public.erp_apply_customer_price_upsert(text, text, text, text, bigint, boolean, text);
+DROP FUNCTION IF EXISTS public.erp_apply_driver_upsert(text, uuid, text, text, text, boolean);
+DROP FUNCTION IF EXISTS public.erp_apply_customer_credit_terms_update(text, bigint, integer);
+DROP FUNCTION IF EXISTS public.erp_apply_sales_order_cancel(text, text, text);
+DROP FUNCTION IF EXISTS public.erp_apply_sales_order_upsert(text, text, text, text, text, bigint, integer, bigint, integer, bigint, bigint, bigint, text, text, text, jsonb);
+DROP FUNCTION IF EXISTS public.erp_apply_sales_order_conversion(text, text, text);
+DROP FUNCTION IF EXISTS public.erp_is_product_unit_referenced(text);
 DROP FUNCTION IF EXISTS public.erp_apply_product_stock_update(text, bigint, boolean, bigint);
 DROP FUNCTION IF EXISTS public.erp_apply_invoice_financial_update(text, text, bigint, bigint, bigint, text, text, text);
 DROP FUNCTION IF EXISTS public.erp_apply_customer_ledger_update(text, bigint, bigint, bigint, bigint);
@@ -97,6 +116,11 @@ DROP POLICY IF EXISTS erp_writer_update_products ON public.products;
 DROP TRIGGER IF EXISTS trg_guard_products_inventory_owner ON public.products;
 DROP FUNCTION IF EXISTS public.guard_legacy_product_stock_writes();
 DROP FUNCTION IF EXISTS public.current_active_erp_role();
+DROP FUNCTION IF EXISTS public.erp_guard_product_units_mutation();
+DROP FUNCTION IF EXISTS public.erp_guard_customer_prices_mutation();
+DROP FUNCTION IF EXISTS public.erp_guard_driver_mutation();
+DROP FUNCTION IF EXISTS public.erp_guard_sales_order_item_mutation();
+DROP FUNCTION IF EXISTS public.erp_guard_sales_order_mutation();
 DROP FUNCTION IF EXISTS public.erp_guard_invoice_mutation();
 DROP FUNCTION IF EXISTS public.erp_guard_customer_cached_aggregates();
 DROP FUNCTION IF EXISTS public.erp_forbid_truncate();

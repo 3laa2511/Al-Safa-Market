@@ -28,6 +28,10 @@ const MIGRATION_005 = fs.readFileSync(
   path.join(ROOT_DIR, 'supabase/migrations/005_phase2_financial_security_remediation.sql'),
   'utf8'
 );
+const MIGRATION_006 = fs.readFileSync(
+  path.join(ROOT_DIR, 'supabase/migrations/006_phase2_remaining_privilege_hardening.sql'),
+  'utf8'
+);
 const ROLLBACK_999 = fs.readFileSync(
   path.join(ROOT_DIR, 'supabase/migrations/999_rollback_wholesale_additive.sql'),
   'utf8'
@@ -151,8 +155,9 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     await db.exec(MIGRATION_003);
     await db.exec(MIGRATION_004);
     await db.exec(MIGRATION_005);
+    await db.exec(MIGRATION_006);
 
-    // Seed wholesale ERP staff & drivers
+    // Seed wholesale ERP staff & drivers (drivers & extra units via audited Migration 006 RPCs)
     await db.exec(`
       INSERT INTO public.admin_users (uid, email, display_name, role, status) VALUES
         ('${UID_MANAGER}', 'manager@example.com', 'Manager', 'MANAGER', 'active'),
@@ -162,15 +167,21 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
         ('${UID_DRIVER_1}', 'driver1@example.com', 'Driver One', 'DRIVER', 'active'),
         ('${UID_DRIVER_2}', 'driver2@example.com', 'Driver Two', 'DRIVER', 'active');
 
-      INSERT INTO public.drivers (id, user_uid, full_name, phone, vehicle_info) VALUES
-        ('drv-1', '${UID_DRIVER_1}', 'سائق ١ - كريم', '01011112221', 'نقل 123'),
-        ('drv-2', '${UID_DRIVER_2}', 'سائق ٢ - طارق', '01011112222', 'نقل 456');
+      SELECT public.upsert_driver_atomic(
+        '${UID_OWNER}'::uuid, 'drv-1', '${UID_DRIVER_1}'::uuid,
+        'سائق ١ - كريم', '01011112221', 'نقل 123', true, false,
+        'Seed driver 1', 'idem-seed-drv-1'
+      );
+      SELECT public.upsert_driver_atomic(
+        '${UID_OWNER}'::uuid, 'drv-2', '${UID_DRIVER_2}'::uuid,
+        'سائق ٢ - طارق', '01011112222', 'نقل 456', true, false,
+        'Seed driver 2', 'idem-seed-drv-2'
+      );
 
-      -- Add carton unit (1 carton = 12 pieces) for prod-tea
-      INSERT INTO public.product_units (
-        id, product_id, unit_name, unit_name_en, conversion_factor, selling_price_piasters, is_default, is_active
-      ) VALUES (
-        'pu-tea-carton', 'prod-tea', 'كرتونة (12 عبوة)', 'Carton (12 pcs)', 12, 13000, false, true
+      -- Add carton unit (1 carton = 12 pieces) for prod-tea via audited RPC
+      SELECT public.upsert_product_unit_atomic(
+        '${UID_OWNER}'::uuid, 'prod-tea', 'كرتونة (12 عبوة)', 'Carton (12 pcs)',
+        12, 13000, '', false, true, 'pu-tea-carton', 'idem-seed-pu-tea-carton'
       );
     `);
   });
@@ -253,9 +264,10 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     );
     assert.equal(nonEligible.rows[0].count, '0');
 
-    // 2. Rerun MIGRATION_004 + MIGRATION_005 idempotently -> still exact same 2 opening_stock rows & preserved stock balances
+    // 2. Rerun MIGRATION_004 + MIGRATION_005 + MIGRATION_006 idempotently -> still exact same 2 opening_stock rows & preserved stock balances
     await db.exec(MIGRATION_004);
     await db.exec(MIGRATION_005);
+    await db.exec(MIGRATION_006);
     const afterRerunCount = await db.query<{ count: string }>(
       `SELECT count(*)::text FROM public.stock_movements WHERE movement_type = 'opening_stock'`
     );
@@ -408,11 +420,10 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     );
     const custId = custRes.rows[0].res.customerId as string;
 
-    // Add customer-specific custom carton price on prod-tea (110.00 EGP = 11000 piasters instead of 13000)
+    // Add customer-specific custom carton price on prod-tea (110.00 EGP = 11000 piasters instead of 13000) via audited RPC
     await db.query(
-      `INSERT INTO public.customer_prices (id, customer_id, product_id, unit_id, custom_price_piasters, updated_by_uid)
-       VALUES ('cp-1', $1, 'prod-tea', 'pu-tea-carton', 11000, $2)`,
-      [custId, UID_MANAGER]
+      `SELECT public.upsert_customer_price_atomic($1::uuid, $2, 'prod-tea', 'pu-tea-carton', 11000, true, 'VIP carton pricing', 'idem-seed-cp-1')`,
+      [UID_MANAGER, custId]
     );
 
     // 3. Sales confirms invoice: 2 cartons tea (2 * 11000 = 22000) + 5 bags sugar (5 * 1000 = 5000) = 27000
@@ -1037,10 +1048,34 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
            'receive_stock_purchase_atomic',
            'cancel_confirmed_invoice_atomic',
            'process_return_atomic',
-           'record_financial_adjustment_atomic',
-           'record_expense_atomic',
-           'close_cash_register_atomic'
-         )`
+            'record_financial_adjustment_atomic',
+            'record_expense_atomic',
+            'close_cash_register_atomic',
+            'erp_is_product_unit_referenced',
+            'erp_guard_sales_order_mutation',
+            'erp_guard_sales_order_item_mutation',
+            'erp_guard_driver_mutation',
+            'erp_guard_customer_prices_mutation',
+            'erp_guard_product_units_mutation',
+            'erp_apply_sales_order_conversion',
+            'erp_apply_sales_order_upsert',
+            'erp_apply_sales_order_cancel',
+            'erp_apply_customer_credit_terms_update',
+            'erp_apply_driver_upsert',
+            'erp_apply_customer_price_upsert',
+            'erp_apply_customer_price_deactivate',
+            'erp_apply_product_unit_upsert',
+            'erp_apply_product_unit_deactivate',
+            'create_sales_order_atomic',
+            'update_sales_order_atomic',
+            'cancel_sales_order_atomic',
+            'update_customer_credit_terms_atomic',
+            'upsert_driver_atomic',
+            'upsert_customer_price_atomic',
+            'deactivate_customer_price_atomic',
+            'upsert_product_unit_atomic',
+            'deactivate_product_unit_atomic'
+          )`
     );
 
     for (const trigFnName of [
@@ -1048,6 +1083,11 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       'erp_forbid_mutation',
       'erp_guard_customer_cached_aggregates',
       'erp_guard_invoice_mutation',
+      'erp_guard_sales_order_mutation',
+      'erp_guard_sales_order_item_mutation',
+      'erp_guard_driver_mutation',
+      'erp_guard_customer_prices_mutation',
+      'erp_guard_product_units_mutation',
     ]) {
       const trigFn = fnAudit.rows.find((r) => r.proname === trigFnName);
       assert.ok(trigFn, `${trigFnName} must exist`);
@@ -1061,7 +1101,19 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     assert.equal(stockWriterFn.owner_name, 'erp_inventory_writer');
     assert.ok(stockWriterFn.proconfig?.includes('search_path=public, pg_temp'));
 
-    for (const ledgerWriterFnName of ['erp_apply_customer_ledger_update', 'erp_apply_invoice_financial_update']) {
+    for (const ledgerWriterFnName of [
+      'erp_apply_customer_ledger_update',
+      'erp_apply_invoice_financial_update',
+      'erp_apply_sales_order_conversion',
+      'erp_apply_sales_order_upsert',
+      'erp_apply_sales_order_cancel',
+      'erp_apply_customer_credit_terms_update',
+      'erp_apply_driver_upsert',
+      'erp_apply_customer_price_upsert',
+      'erp_apply_customer_price_deactivate',
+      'erp_apply_product_unit_upsert',
+      'erp_apply_product_unit_deactivate',
+    ]) {
       const lwFn = fnAudit.rows.find((r) => r.proname === ledgerWriterFnName);
       assert.ok(lwFn, `${ledgerWriterFnName} must exist`);
       assert.equal(lwFn.prosecdef, true);
@@ -1101,7 +1153,7 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       anon_led: false,
     });
 
-    // Verify table privilege matrix: zero INSERT/DELETE for service_role & internal writer roles on customers/invoices
+    // Verify table privilege matrix: zero INSERT/UPDATE/DELETE/TRUNCATE for service_role on Migration 006 hardened tables
     const privAudit = await db.query<{
       sr_cust_ins: boolean;
       sr_inv_ins: boolean;
@@ -1121,6 +1173,22 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       sr_ret_ins: boolean;
       sr_stk_ins: boolean;
       sr_cash_ins: boolean;
+      sr_so_ins: boolean;
+      sr_so_upd: boolean;
+      sr_so_del: boolean;
+      sr_soi_ins: boolean;
+      sr_cp_ins: boolean;
+      sr_cp_upd: boolean;
+      sr_cp_del: boolean;
+      sr_pu_ins: boolean;
+      sr_pu_upd: boolean;
+      sr_pu_del: boolean;
+      sr_cust_upd_limit: boolean;
+      sr_cust_upd_terms: boolean;
+      sr_drv_ins: boolean;
+      sr_drv_upd_uid: boolean;
+      sr_drv_upd_name: boolean;
+      sr_drv_del: boolean;
     }>(
       `SELECT
          has_table_privilege('service_role', 'public.customers', 'INSERT') AS sr_cust_ins,
@@ -1140,7 +1208,23 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
          has_table_privilege('service_role', 'public.payments', 'INSERT') AS sr_pay_ins,
          has_table_privilege('service_role', 'public.returns', 'INSERT') AS sr_ret_ins,
          has_table_privilege('service_role', 'public.stock_movements', 'INSERT') AS sr_stk_ins,
-         has_table_privilege('service_role', 'public.cash_register_entries', 'INSERT') AS sr_cash_ins`
+         has_table_privilege('service_role', 'public.cash_register_entries', 'INSERT') AS sr_cash_ins,
+         has_table_privilege('service_role', 'public.sales_orders', 'INSERT') AS sr_so_ins,
+         has_table_privilege('service_role', 'public.sales_orders', 'UPDATE') AS sr_so_upd,
+         has_table_privilege('service_role', 'public.sales_orders', 'DELETE') AS sr_so_del,
+         has_table_privilege('service_role', 'public.sales_order_items', 'INSERT') AS sr_soi_ins,
+         has_table_privilege('service_role', 'public.customer_prices', 'INSERT') AS sr_cp_ins,
+         has_table_privilege('service_role', 'public.customer_prices', 'UPDATE') AS sr_cp_upd,
+         has_table_privilege('service_role', 'public.customer_prices', 'DELETE') AS sr_cp_del,
+         has_table_privilege('service_role', 'public.product_units', 'INSERT') AS sr_pu_ins,
+         has_table_privilege('service_role', 'public.product_units', 'UPDATE') AS sr_pu_upd,
+         has_table_privilege('service_role', 'public.product_units', 'DELETE') AS sr_pu_del,
+         has_column_privilege('service_role', 'public.customers', 'credit_limit_piasters', 'UPDATE') AS sr_cust_upd_limit,
+         has_column_privilege('service_role', 'public.customers', 'payment_terms_days', 'UPDATE') AS sr_cust_upd_terms,
+         has_table_privilege('service_role', 'public.drivers', 'INSERT') AS sr_drv_ins,
+         has_column_privilege('service_role', 'public.drivers', 'user_uid', 'UPDATE') AS sr_drv_upd_uid,
+         has_column_privilege('service_role', 'public.drivers', 'full_name', 'UPDATE') AS sr_drv_upd_name,
+         has_table_privilege('service_role', 'public.drivers', 'DELETE') AS sr_drv_del`
     );
     assert.deepEqual(privAudit.rows[0], {
       sr_cust_ins: false,
@@ -1161,7 +1245,135 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       sr_ret_ins: false,
       sr_stk_ins: false,
       sr_cash_ins: false,
+      sr_so_ins: false,
+      sr_so_upd: false,
+      sr_so_del: false,
+      sr_soi_ins: false,
+      sr_cp_ins: false,
+      sr_cp_upd: false,
+      sr_cp_del: false,
+      sr_pu_ins: false,
+      sr_pu_upd: false,
+      sr_pu_del: false,
+      sr_cust_upd_limit: false,
+      sr_cust_upd_terms: false,
+      sr_drv_ins: false,
+      sr_drv_upd_uid: false,
+      sr_drv_upd_name: true,
+      sr_drv_del: false,
     });
+
+    // 6e. Migration 006 functional & security workflows: sales_orders, credit terms, driver identity, customer_prices, product_units, cascade delete
+    await expectRoleRejection(
+      'service_role',
+      false,
+      () => db.query(`UPDATE public.customers SET credit_limit_piasters = 9999999 WHERE id = $1`, [custId]),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      false,
+      () => db.query(`UPDATE public.drivers SET user_uid = $1 WHERE id = 'drv-1'`, [UID_OWNER]),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      false,
+      () => db.query(`INSERT INTO public.sales_orders (id, order_number, customer_id, subtotal_piasters, total_piasters, created_by_uid) VALUES ('so-bad', 'SO-BAD', $1, 100, 100, 'x')`, [custId]),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'postgres',
+      false,
+      () => db.query(`UPDATE public.customers SET credit_limit_piasters = 9999999 WHERE id = $1`, [custId]),
+      /DIRECT_CUSTOMER_CREDIT_TERMS_MUTATION_FORBIDDEN/
+    );
+    await expectRoleRejection(
+      'postgres',
+      false,
+      () => db.query(`UPDATE public.drivers SET user_uid = $1 WHERE id = 'drv-1'`, [UID_OWNER]),
+      /DIRECT_DRIVER_USER_UID_MUTATION_FORBIDDEN/
+    );
+
+    // Sales order create -> update -> convert via confirm_invoice_atomic -> immutable
+    const soCreate = await db.query<{ res: { salesOrderId: string; totalPiasters: number } }>(
+      `SELECT public.create_sales_order_atomic($1::uuid, $2, $3::jsonb, 0, 0, 'draft', '', 'Draft order', 'idem-so-create-1') AS res`,
+      [UID_SALES, custId, JSON.stringify([{ productId: 'prod-sugar', quantity: 2 }])]
+    );
+    const soId = soCreate.rows[0].res.salesOrderId;
+    assert.equal(soCreate.rows[0].res.totalPiasters, 2000);
+
+    const soUpd = await db.query<{ res: { totalPiasters: number; status: string } }>(
+      `SELECT public.update_sales_order_atomic($1::uuid, $2, $3::jsonb, 0, 0, 'pending_approval', '', 'Updated qty', 'idem-so-upd-1') AS res`,
+      [UID_SALES, soId, JSON.stringify([{ productId: 'prod-sugar', quantity: 3 }])]
+    );
+    assert.equal(soUpd.rows[0].res.totalPiasters, 3000);
+    assert.equal(soUpd.rows[0].res.status, 'pending_approval');
+
+    const soInv = await db.query<{ res: { invoiceId: string } }>(
+      `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 3000, 'cash', '', '', false, '', 'From SO', $4, 'idem-so-conv-1') AS res`,
+      [UID_SALES, custId, JSON.stringify([{ productId: 'prod-sugar', quantity: 3 }]), soId]
+    );
+    const soRowAfter = await db.query<{ status: string; converted_invoice_id: string }>(
+      `SELECT status, converted_invoice_id FROM public.sales_orders WHERE id = $1`,
+      [soId]
+    );
+    assert.deepEqual(soRowAfter.rows[0], { status: 'confirmed', converted_invoice_id: soInv.rows[0].res.invoiceId });
+
+    await assert.rejects(
+      db.query(
+        `SELECT public.update_customer_credit_terms_atomic($1::uuid, $2, 600000, 21, 'Sales attempt', 'idem-cred-sales-fail')`,
+        [UID_SALES, custId]
+      ),
+      /FORBIDDEN_ROLE:SALES_EMPLOYEE/
+    );
+    const credUpd = await db.query<{ res: { creditLimitPiasters: number; paymentTermsDays: number } }>(
+      `SELECT public.update_customer_credit_terms_atomic($1::uuid, $2, 600000, 21, 'Accountant approved expansion', 'idem-cred-acct-ok') AS res`,
+      [UID_ACCOUNTANT, custId]
+    );
+    assert.equal(credUpd.rows[0].res.creditLimitPiasters, 600000);
+    assert.equal(credUpd.rows[0].res.paymentTermsDays, 21);
+
+    // Second conversion or update on confirmed SO fails cleanly
+    await assert.rejects(
+      db.query(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 0, 'cash', '', '', false, '', 'Double conv', $4, 'idem-so-conv-2')`,
+        [UID_SALES, custId, JSON.stringify([{ productId: 'prod-sugar', quantity: 1 }]), soId]
+      ),
+      /SALES_ORDER_NOT_CONVERTIBLE:confirmed/
+    );
+
+    // Product unit conversion_factor locked once referenced by invoice_items
+    await assert.rejects(
+      db.query(
+        `SELECT public.upsert_product_unit_atomic($1::uuid, 'prod-tea', 'كرتونة (12 عبوة)', 'Carton', 24, 13000, '', false, true, 'pu-tea-carton', 'idem-pu-lock-fail')`,
+        [UID_MANAGER]
+      ),
+      /PRODUCT_UNIT_CONVERSION_FACTOR_LOCKED_BY_HISTORY/
+    );
+
+    // Unused product DELETE still triggers ON DELETE CASCADE on product_units & customer_prices under service_role
+    await db.exec(`
+      INSERT INTO public.products (id, name, category_id, price, unit, stock_quantity, track_stock, is_active, is_available, is_demo)
+      VALUES ('prod-demo-cascade', 'Demo Cascade', 'cat-dry', 20.00, 'قطعة', 0, false, true, true, true);
+      SELECT public.upsert_product_unit_atomic('${UID_OWNER}'::uuid, 'prod-demo-cascade', 'قطعة', 'Piece', 1, 2000, '', true, true, 'pu-demo-cascade', 'idem-pu-demo-casc');
+      SELECT public.upsert_customer_price_atomic('${UID_OWNER}'::uuid, '${custId}', 'prod-demo-cascade', 'pu-demo-cascade', 1800, true, 'Demo custom price', 'idem-cp-demo-casc');
+    `);
+    await db.exec('BEGIN');
+    try {
+      await db.exec('SET LOCAL SESSION AUTHORIZATION service_role');
+      await db.query(`DELETE FROM public.products WHERE id = 'prod-demo-cascade'`);
+      await db.exec('COMMIT');
+    } catch (err) {
+      await db.exec('ROLLBACK');
+      throw err;
+    }
+    const leftoverCascade = await db.query<{ pu: string; cp: string }>(
+      `SELECT
+         (SELECT count(*)::text FROM public.product_units WHERE product_id = 'prod-demo-cascade') AS pu,
+         (SELECT count(*)::text FROM public.customer_prices WHERE product_id = 'prod-demo-cascade') AS cp`
+    );
+    assert.deepEqual(leftoverCascade.rows[0], { pu: '0', cp: '0' });
   });
 
   it('Deliverable 7: handles concurrent invoice stock races, credit-limit races, and overpayment races safely without ledger drift', async () => {
@@ -1266,6 +1478,7 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       await cleanDb.exec(MIGRATION_003);
       await cleanDb.exec(MIGRATION_004);
       await cleanDb.exec(MIGRATION_005);
+      await cleanDb.exec(MIGRATION_006);
 
       // Before rollback: verify both internal writer roles and their owner memberships exist
       const preRoles = await cleanDb.query<{ count: string }>(
@@ -1339,7 +1552,19 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
              'guard_legacy_product_stock_writes', 'erp_guard_invoice_mutation',
              'erp_guard_customer_cached_aggregates', 'erp_forbid_mutation', 'erp_forbid_truncate',
              'write_audit_log_atomic', 'current_active_erp_role', 'assert_inventory_owned_by_wholesale',
-             'assert_erp_actor_permission'
+             'assert_erp_actor_permission',
+             'erp_is_product_unit_referenced', 'erp_guard_sales_order_mutation',
+             'erp_guard_sales_order_item_mutation', 'erp_guard_driver_mutation',
+             'erp_guard_customer_prices_mutation', 'erp_guard_product_units_mutation',
+             'erp_apply_sales_order_conversion', 'erp_apply_sales_order_upsert',
+             'erp_apply_sales_order_cancel', 'erp_apply_customer_credit_terms_update',
+             'erp_apply_driver_upsert', 'erp_apply_customer_price_upsert',
+             'erp_apply_customer_price_deactivate', 'erp_apply_product_unit_upsert',
+             'erp_apply_product_unit_deactivate',
+             'create_sales_order_atomic', 'update_sales_order_atomic', 'cancel_sales_order_atomic',
+             'update_customer_credit_terms_atomic', 'upsert_driver_atomic',
+             'upsert_customer_price_atomic', 'deactivate_customer_price_atomic',
+             'upsert_product_unit_atomic', 'deactivate_product_unit_atomic'
            )`
       );
       assert.equal(leftoverFunctions.rows[0].count, '0');
@@ -1370,12 +1595,13 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       );
       assert.equal(postMemberships.rows[0].count, '0');
 
-      // Re-applying 001..005 after clean rollback must succeed cleanly with zero leftover conflicts
+      // Re-applying 001..006 after clean rollback must succeed cleanly with zero leftover conflicts
       await cleanDb.exec(MIGRATION_001);
       await cleanDb.exec(MIGRATION_002);
       await cleanDb.exec(MIGRATION_003);
       await cleanDb.exec(MIGRATION_004);
       await cleanDb.exec(MIGRATION_005);
+      await cleanDb.exec(MIGRATION_006);
       const reappliedRoles = await cleanDb.query<{ count: string }>(
         `SELECT count(*)::text FROM pg_roles WHERE rolname IN ('erp_inventory_writer', 'erp_ledger_writer')`
       );

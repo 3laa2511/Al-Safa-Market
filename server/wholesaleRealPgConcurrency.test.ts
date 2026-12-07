@@ -29,12 +29,17 @@ const MIGRATION_002 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/0
 const MIGRATION_003 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/003_wholesale_rls_and_grants.sql'), 'utf8');
 const MIGRATION_004 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/004_phase2_review_corrections.sql'), 'utf8');
 const MIGRATION_005 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/005_phase2_financial_security_remediation.sql'), 'utf8');
+const MIGRATION_006 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/006_phase2_remaining_privilege_hardening.sql'), 'utf8');
+const ROLLBACK_999 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/999_rollback_wholesale_additive.sql'), 'utf8');
 
 const UID_OWNER = '11111111-1111-4111-8111-111111111111';
+const UID_CATALOG = '22222222-2222-4222-8222-222222222222';
+const UID_MANAGER = '44444444-4444-4444-8444-444444444444';
 const UID_SALES = '55555555-5555-4555-8555-555555555555';
 const UID_WAREHOUSE = '66666666-6666-4666-8666-666666666666';
 const UID_ACCOUNTANT = '77777777-7777-4777-8777-777777777777';
 const UID_DRIVER_1 = '88888888-8888-4888-8888-888888888881';
+const UID_DRIVER_2 = '88888888-8888-4888-8888-888888888882';
 
 async function bootstrapRealPgSchema(client: Client, config: PgTestConnectionConfig) {
   await verifyConnectedDisposableDatabase(client, config);
@@ -115,18 +120,31 @@ async function bootstrapRealPgSchema(client: Client, config: PgTestConnectionCon
   await client.query(MIGRATION_003);
   await client.query(MIGRATION_004);
   await client.query(MIGRATION_005);
+  await client.query(MIGRATION_006);
 
   await client.query(`
     INSERT INTO public.admin_users (uid, email, display_name, role, status) VALUES
+      ('${UID_CATALOG}', 'cat@example.com', 'Catalog Editor', 'CATALOG_EDITOR', 'active'),
+      ('${UID_MANAGER}', 'manager@example.com', 'Manager', 'MANAGER', 'active'),
       ('${UID_SALES}', 'sales@example.com', 'Sales Rep', 'SALES_EMPLOYEE', 'active'),
       ('${UID_WAREHOUSE}', 'warehouse@example.com', 'Warehouse', 'WAREHOUSE_EMPLOYEE', 'active'),
       ('${UID_ACCOUNTANT}', 'accountant@example.com', 'Accountant', 'ACCOUNTANT', 'active'),
-      ('${UID_DRIVER_1}', 'driver1@example.com', 'Driver One', 'DRIVER', 'active')
+      ('${UID_DRIVER_1}', 'driver1@example.com', 'Driver One', 'DRIVER', 'active'),
+      ('${UID_DRIVER_2}', 'driver2@example.com', 'Driver Two', 'DRIVER', 'active')
     ON CONFLICT (uid) DO NOTHING;
 
-    INSERT INTO public.drivers (id, user_uid, full_name, phone, vehicle_info)
-    VALUES ('drv-pg-1', '${UID_DRIVER_1}', 'سائق اختبار ١', '01099001122', 'نقل 100')
-    ON CONFLICT (id) DO NOTHING;
+    SELECT public.upsert_driver_atomic(
+      '${UID_OWNER}'::uuid,
+      'drv-pg-1',
+      '${UID_DRIVER_1}'::uuid,
+      'سائق اختبار ١',
+      '01099001122',
+      'نقل 100',
+      true,
+      false,
+      'Bootstrap PG test driver',
+      'pg-seed-drv-1'
+    );
   `);
 }
 
@@ -1155,6 +1173,392 @@ describe(
       const auditRpcFn = newFnMeta.rows.find((r) => r.proname === 'write_audit_log_atomic')!;
       assert.equal(auditRpcFn.prosecdef, true);
       assert.ok(auditRpcFn.proconfig?.includes('search_path=public, pg_temp'));
+    });
+
+    it('10. Migration 006 Hardening: enforces privileges, concurrent sales-order conversion serialization, credit-terms/driver/price/unit RPCs, unit lock & cascade', async () => {
+      // 10a. Privilege matrix for Migration 006 tables & columns
+      for (const tbl of ['sales_orders', 'sales_order_items', 'customer_prices', 'product_units']) {
+        const priv = await conn1.query<{ sel: boolean; ins: boolean; upd: boolean; del: boolean; trn: boolean }>(
+          `SELECT
+             has_table_privilege('service_role', $1, 'SELECT') AS sel,
+             has_table_privilege('service_role', $1, 'INSERT') AS ins,
+             has_table_privilege('service_role', $1, 'UPDATE') AS upd,
+             has_table_privilege('service_role', $1, 'DELETE') AS del,
+             has_table_privilege('service_role', $1, 'TRUNCATE') AS trn`,
+          [`public.${tbl}`]
+        );
+        assert.deepEqual(
+          priv.rows[0],
+          { sel: true, ins: false, upd: false, del: false, trn: false },
+          `Expected SELECT-only service_role on public.${tbl}`
+        );
+
+        const lowPriv = await conn1.query<{
+          anon_ins: boolean;
+          anon_upd: boolean;
+          auth_ins: boolean;
+          auth_upd: boolean;
+          iw_ins: boolean;
+          iw_upd: boolean;
+        }>(
+          `SELECT
+             has_table_privilege('anon', $1, 'INSERT') AS anon_ins,
+             has_table_privilege('anon', $1, 'UPDATE') AS anon_upd,
+             has_table_privilege('authenticated', $1, 'INSERT') AS auth_ins,
+             has_table_privilege('authenticated', $1, 'UPDATE') AS auth_upd,
+             has_table_privilege('erp_inventory_writer', $1, 'INSERT') AS iw_ins,
+             has_table_privilege('erp_inventory_writer', $1, 'UPDATE') AS iw_upd`,
+          [`public.${tbl}`]
+        );
+        assert.deepEqual(lowPriv.rows[0], {
+          anon_ins: false,
+          anon_upd: false,
+          auth_ins: false,
+          auth_upd: false,
+          iw_ins: false,
+          iw_upd: false,
+        });
+      }
+
+      const colPriv = await conn1.query<{
+        cust_limit: boolean;
+        cust_terms: boolean;
+        cust_notes: boolean;
+        drv_ins: boolean;
+        drv_del: boolean;
+        drv_uid_upd: boolean;
+        drv_cash_upd: boolean;
+        drv_name_upd: boolean;
+      }>(
+        `SELECT
+           has_column_privilege('service_role', 'public.customers', 'credit_limit_piasters', 'UPDATE') AS cust_limit,
+           has_column_privilege('service_role', 'public.customers', 'payment_terms_days', 'UPDATE') AS cust_terms,
+           has_column_privilege('service_role', 'public.customers', 'notes', 'UPDATE') AS cust_notes,
+           has_table_privilege('service_role', 'public.drivers', 'INSERT') AS drv_ins,
+           has_table_privilege('service_role', 'public.drivers', 'DELETE') AS drv_del,
+           has_column_privilege('service_role', 'public.drivers', 'user_uid', 'UPDATE') AS drv_uid_upd,
+           has_column_privilege('service_role', 'public.drivers', 'held_cash_piasters', 'UPDATE') AS drv_cash_upd,
+           has_column_privilege('service_role', 'public.drivers', 'full_name', 'UPDATE') AS drv_name_upd`
+      );
+      assert.deepEqual(colPriv.rows[0], {
+        cust_limit: false,
+        cust_terms: false,
+        cust_notes: true,
+        drv_ins: false,
+        drv_del: false,
+        drv_uid_upd: false,
+        drv_cash_upd: false,
+        drv_name_upd: true,
+      });
+
+      // Internal erp_apply_* & erp_is_product_unit_referenced are NOT executable by service_role/authenticated/anon
+      const execPriv = await conn1.query<{ proname: string; sr_exec: boolean; auth_exec: boolean; anon_exec: boolean }>(
+        `SELECT p.proname,
+                has_function_privilege('service_role', p.oid, 'EXECUTE') AS sr_exec,
+                has_function_privilege('authenticated', p.oid, 'EXECUTE') AS auth_exec,
+                has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_exec
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public'
+           AND p.proname IN (
+             'erp_apply_sales_order_conversion', 'erp_apply_sales_order_upsert',
+             'erp_apply_sales_order_cancel', 'erp_apply_customer_credit_terms_update',
+             'erp_apply_driver_upsert', 'erp_apply_customer_price_upsert',
+             'erp_apply_customer_price_deactivate', 'erp_apply_product_unit_upsert',
+             'erp_apply_product_unit_deactivate', 'erp_is_product_unit_referenced'
+           )`
+      );
+      assert.equal(execPriv.rows.length, 10);
+      for (const row of execPriv.rows) {
+        assert.deepEqual(
+          { sr: row.sr_exec, auth: row.auth_exec, anon: row.anon_exec },
+          { sr: false, auth: false, anon: false },
+          `Internal helper ${row.proname} must not be executable`
+        );
+      }
+
+      // 10b. Concurrent Sales Order Double-Conversion Race across conn1 & conn2
+      await seedWholesaleProduct(conn1, 'prod-pg-so', 'SO Race Coffee', 25.0, 2500, 25);
+      const custRes = await conn1.query<{ res: { customerId: string } }>(
+        `SELECT public.create_customer_atomic($1::uuid, 'عميل أمر بيع 006', 'سامح', '01010006001', '', '', '', '', 50000, 14, 0, '', 'pg-cust-so-race') AS res`,
+        [UID_ACCOUNTANT]
+      );
+      const soCustId = custRes.rows[0].res.customerId;
+
+      const soRes = await conn1.query<{ res: { salesOrderId: string; totalPiasters: number } }>(
+        `SELECT public.create_sales_order_atomic($1::uuid, $2, $3::jsonb, 0, 0, 'draft', '', 'Initial SO', 'pg-so-create') AS res`,
+        [UID_SALES, soCustId, JSON.stringify([{ productId: 'prod-pg-so', quantity: 4 }])]
+      );
+      const soId = soRes.rows[0].res.salesOrderId;
+      assert.equal(soRes.rows[0].res.totalPiasters, 10000);
+
+      // Concurrent update + convert OR concurrent double conversion: launch 2 simultaneous conversions!
+      const soConvRace = await Promise.allSettled([
+        conn1.query<{ res: { invoiceId: string } }>(
+          `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 0, 'cash', '', '', false, '', 'Conv A', $4, 'pg-so-conv-1') AS res`,
+          [UID_SALES, soCustId, JSON.stringify([{ productId: 'prod-pg-so', quantity: 4 }]), soId]
+        ),
+        conn2.query<{ res: { invoiceId: string } }>(
+          `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 0, 'cash', '', '', false, '', 'Conv B', $4, 'pg-so-conv-2') AS res`,
+          [UID_SALES, soCustId, JSON.stringify([{ productId: 'prod-pg-so', quantity: 4 }]), soId]
+        ),
+      ]);
+      const soConvOk = soConvRace.filter((r) => r.status === 'fulfilled');
+      const soConvErr = soConvRace.filter((r) => r.status === 'rejected');
+      assert.equal(soConvOk.length, 1);
+      assert.equal(soConvErr.length, 1);
+      assert.match(String((soConvErr[0] as PromiseRejectedResult).reason), /SALES_ORDER_NOT_CONVERTIBLE:confirmed/);
+
+      const soStock = await conn3.query<{ base_stock_quantity: string }>(
+        `SELECT base_stock_quantity::text FROM public.products WHERE id = 'prod-pg-so'`
+      );
+      assert.equal(soStock.rows[0].base_stock_quantity, '21');
+
+      const invSoCount = await conn3.query<{ count: string }>(
+        `SELECT count(*)::text FROM public.invoices WHERE sales_order_id = $1`,
+        [soId]
+      );
+      assert.equal(invSoCount.rows[0].count, '1');
+
+      // Cancel workflow on a second sales order
+      const so2Res = await conn1.query<{ res: { salesOrderId: string } }>(
+        `SELECT public.create_sales_order_atomic($1::uuid, $2, $3::jsonb, 0, 0, 'draft', '', 'To cancel', 'pg-so-create-2') AS res`,
+        [UID_SALES, soCustId, JSON.stringify([{ productId: 'prod-pg-so', quantity: 1 }])]
+      );
+      const so2Id = so2Res.rows[0].res.salesOrderId;
+      const soCancelRes = await conn1.query<{ res: { status: string } }>(
+        `SELECT public.cancel_sales_order_atomic($1::uuid, $2, 'Customer postponed', 'pg-so-cancel-2') AS res`,
+        [UID_SALES, so2Id]
+      );
+      assert.equal(soCancelRes.rows[0].res.status, 'cancelled');
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.update_sales_order_atomic($1::uuid, $2, $3::jsonb, 0, 0, 'draft', '', 'Edit after cancel', 'pg-so-edit-cancelled')`,
+          [UID_SALES, so2Id, JSON.stringify([{ productId: 'prod-pg-so', quantity: 2 }])]
+        ),
+        /SALES_ORDER_FINALIZED_IMMUTABLE:cancelled/
+      );
+
+      // 10c. Credit Limit & Payment Terms RPC + serialization + direct write blocks
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.update_customer_credit_terms_atomic($1::uuid, $2, 999999, 30, 'Sales trying raise', 'pg-cred-sales-deny')`,
+          [UID_SALES, soCustId]
+        ),
+        /FORBIDDEN_ROLE:SALES_EMPLOYEE/
+      );
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.update_customer_credit_terms_atomic($1::uuid, $2, 999999, 30, '', 'pg-cred-no-reason')`,
+          [UID_ACCOUNTANT, soCustId]
+        ),
+        /CREDIT_TERMS_REASON_REQUIRED/
+      );
+      const credUpdRes = await conn1.query<{ res: { creditLimitPiasters: number; paymentTermsDays: number } }>(
+        `SELECT public.update_customer_credit_terms_atomic($1::uuid, $2, 120000, 30, 'Approved credit expansion', 'pg-cred-ok') AS res`,
+        [UID_ACCOUNTANT, soCustId]
+      );
+      assert.deepEqual(
+        { limit: credUpdRes.rows[0].res.creditLimitPiasters, terms: credUpdRes.rows[0].res.paymentTermsDays },
+        { limit: 120000, terms: 30 }
+      );
+
+      // 10d. Driver Identity RPC & Guards
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.upsert_driver_atomic($1::uuid, 'drv-pg-bad', $2::uuid, 'Not a driver', '01000000009', '', true, false, 'Bad role', 'pg-drv-bad-role')`,
+          [UID_OWNER, UID_SALES]
+        ),
+        /INVALID_DRIVER_USER_ACCOUNT/
+      );
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.upsert_driver_atomic($1::uuid, 'drv-pg-dup', $2::uuid, 'Dup driver uid', '01000000010', '', true, false, 'Dup uid', 'pg-drv-dup-uid')`,
+          [UID_OWNER, UID_DRIVER_1]
+        ),
+        /DRIVER_USER_UID_ALREADY_BOUND/
+      );
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.upsert_driver_atomic($1::uuid, 'drv-pg-1', $2::uuid, 'سائق اختبار ١', '01099001122', 'نقل 100', true, true, 'Manager hijack attempt', 'pg-drv-mgr-deny')`,
+          [UID_MANAGER, UID_DRIVER_2]
+        ),
+        /DRIVER_UID_REASSIGNMENT_OWNER_REQUIRED/
+      );
+      const drvReassign = await conn1.query<{ res: { userUid: string } }>(
+        `SELECT public.upsert_driver_atomic($1::uuid, 'drv-pg-1', $2::uuid, 'سائق اختبار ١', '01099001122', 'نقل 100', true, true, 'Owner approved handover shift', 'pg-drv-owner-ok') AS res`,
+        [UID_OWNER, UID_DRIVER_2]
+      );
+      assert.equal(drvReassign.rows[0].res.userUid, UID_DRIVER_2);
+      // Restore drv-pg-1 back to UID_DRIVER_1
+      await conn1.query(
+        `SELECT public.upsert_driver_atomic($1::uuid, 'drv-pg-1', $2::uuid, 'سائق اختبار ١', '01099001122', 'نقل 100', true, true, 'Restore driver 1', 'pg-drv-restore')`,
+        [UID_OWNER, UID_DRIVER_1]
+      );
+
+      // 10e. Product Units & Customer Prices RPCs + conversion_factor lock + ON DELETE CASCADE
+      const unit1 = await conn1.query<{ res: { unitId: string } }>(
+        `SELECT public.upsert_product_unit_atomic($1::uuid, 'prod-pg-so', 'قطعة', 'Piece', 1, 2500, 'BAR-SO-1', true, true, 'pu-pg-so-base', 'pg-pu-1') AS res`,
+        [UID_CATALOG]
+      );
+      const unit2 = await conn1.query<{ res: { unitId: string } }>(
+        `SELECT public.upsert_product_unit_atomic($1::uuid, 'prod-pg-so', 'صندوق 10', 'Box 10', 10, 23000, 'BAR-SO-10', false, true, 'pu-pg-so-box', 'pg-pu-2') AS res`,
+        [UID_CATALOG]
+      );
+      assert.equal(unit1.rows[0].res.unitId, 'pu-pg-so-base');
+      assert.equal(unit2.rows[0].res.unitId, 'pu-pg-so-box');
+
+      const cpUpsert = await conn1.query<{ res: { customerPriceId: string } }>(
+        `SELECT public.upsert_customer_price_atomic($1::uuid, $2, 'prod-pg-so', 'pu-pg-so-box', 21500, true, 'Special box agreement', 'pg-cp-1') AS res`,
+        [UID_MANAGER, soCustId]
+      );
+      const cpId = cpUpsert.rows[0].res.customerPriceId;
+
+      // Reference Box 10 in a confirmed invoice -> conversion_factor becomes locked by history!
+      await conn1.query(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 21500, 'cash', '', '', false, '', 'Use box unit', NULL, 'pg-inv-box-ref')`,
+        [UID_SALES, soCustId, JSON.stringify([{ productId: 'prod-pg-so', unitId: 'pu-pg-so-box', quantity: 1 }])]
+      );
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.upsert_product_unit_atomic($1::uuid, 'prod-pg-so', 'صندوق 10', 'Box 10', 12, 23000, 'BAR-SO-10', false, true, 'pu-pg-so-box', 'pg-pu-lock-fail')`,
+          [UID_OWNER]
+        ),
+        /PRODUCT_UNIT_CONVERSION_FACTOR_LOCKED_BY_HISTORY:pu-pg-so-box/
+      );
+
+      // Deactivate customer price & extra unit cleanly
+      const cpDeact = await conn1.query<{ res: { isActive: boolean } }>(
+        `SELECT public.deactivate_customer_price_atomic($1::uuid, $2, 'Promo ended', 'pg-cp-deact') AS res`,
+        [UID_MANAGER, cpId]
+      );
+      assert.equal(cpDeact.rows[0].res.isActive, false);
+
+      const puDeact = await conn1.query<{ res: { isActive: boolean } }>(
+        `SELECT public.deactivate_product_unit_atomic($1::uuid, 'pu-pg-so-box', 'Discontinued carton', 'pg-pu-deact') AS res`,
+        [UID_CATALOG]
+      );
+      assert.equal(puDeact.rows[0].res.isActive, false);
+
+      // Only active unit cannot be deactivated
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.deactivate_product_unit_atomic($1::uuid, 'pu-pg-so-base', 'Try deactivate last active', 'pg-pu-last-fail')`,
+          [UID_CATALOG]
+        ),
+        /CANNOT_DEACTIVATE_ONLY_ACTIVE_UNIT/
+      );
+
+      // Unused product deletion under service_role still cascades cleanly to product_units & customer_prices
+      await conn1.query(`
+        INSERT INTO public.products (id, name, category_id, price, unit, stock_quantity, track_stock, is_active, is_available, is_demo)
+        VALUES ('prod-pg-demo-casc', 'PG Demo Cascade', 'cat-pg', 15.00, 'قطعة', 0, false, true, true, true)
+      `);
+      await conn1.query(
+        `SELECT public.upsert_product_unit_atomic($1::uuid, 'prod-pg-demo-casc', 'قطعة', 'Piece', 1, 1500, '', true, true, 'pu-pg-demo-casc', 'pg-pu-demo-casc')`,
+        [UID_OWNER]
+      );
+      await conn1.query(
+        `SELECT public.upsert_customer_price_atomic($1::uuid, $2, 'prod-pg-demo-casc', 'pu-pg-demo-casc', 1400, true, 'Demo cascade price', 'pg-cp-demo-casc')`,
+        [UID_OWNER, soCustId]
+      );
+      await conn1.query('BEGIN');
+      try {
+        await conn1.query(`SET LOCAL SESSION AUTHORIZATION service_role`);
+        await conn1.query(`DELETE FROM public.products WHERE id = 'prod-pg-demo-casc'`);
+        await conn1.query('COMMIT');
+      } catch (err) {
+        await conn1.query('ROLLBACK');
+        throw err;
+      }
+      const leftoverDemo = await conn3.query<{ pu: string; cp: string }>(
+        `SELECT
+           (SELECT count(*)::text FROM public.product_units WHERE product_id = 'prod-pg-demo-casc') AS pu,
+           (SELECT count(*)::text FROM public.customer_prices WHERE product_id = 'prod-pg-demo-casc') AS cp`
+      );
+      assert.deepEqual(leftoverDemo.rows[0], { pu: '0', cp: '0' });
+
+      // Direct DML & TRUNCATE blocked on new tables under service_role & postgres
+      await assert.rejects(conn1.query(`TRUNCATE TABLE public.customer_prices`), /TRUNCATE_FORBIDDEN/);
+      await assert.rejects(conn1.query(`TRUNCATE TABLE public.product_units CASCADE`), /TRUNCATE_FORBIDDEN/);
+      await assert.rejects(conn1.query(`DELETE FROM public.sales_orders WHERE id = $1`, [soId]), /SALES_ORDER_DELETE_FORBIDDEN/);
+    });
+
+    it('11. Live-DB Rollback Protection + Clean 001..006 -> 999 -> 001..006 Real PostgreSQL 15.20 Verification', async () => {
+      if (!PG_RESOLUTION.runnable) return;
+      // Live wholesale DB must refuse rollback
+      try {
+        await assert.rejects(conn1.query(ROLLBACK_999), /ROLLBACK_ABORTED_LIVE_FINANCIAL_DATA_EXISTS/);
+      } finally {
+        await conn1.query('ROLLBACK').catch(() => {});
+      }
+
+      // Re-bootstrap clean disposable public schema with legacy snapshot + 001..006 (zero financial rows) -> rollback 999 -> reapply 001..006
+      await verifyConnectedDisposableDatabase(conn1, PG_RESOLUTION.config);
+      await conn1.query(`DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;`);
+      await conn1.query(LEGACY_SCHEMA_SQL);
+      await conn1.query(`
+        INSERT INTO public.store_settings (id, store_name_ar, store_name_en, delivery_fee, free_delivery_threshold, minimum_order, is_open)
+        VALUES ('main', 'الصفا ماركت', 'Al Safa Market', 25.00, 500.00, 100.00, true);
+        INSERT INTO public.categories (id, name, name_ar, name_en, sort_order) VALUES ('cat-pg', 'جملة', 'مواد غذائية', 'Wholesale', 1);
+        INSERT INTO public.products (id, name, category_id, price, stock_quantity, track_stock, is_active, is_available)
+        VALUES ('prod-rb-legacy', 'Legacy Sugar', 'cat-pg', 10.00, 30, true, true, true);
+        INSERT INTO public.store_meta (id, primary_owner_uid, primary_owner_email) VALUES ('owner_lock', '${UID_OWNER}', 'owner@example.com');
+        INSERT INTO public.admin_users (uid, email, display_name, role, status) VALUES ('${UID_OWNER}', 'owner@example.com', 'Owner', 'OWNER', 'active');
+        INSERT INTO public.orders (id, order_number, customer_name, customer_phone, delivery_area, delivery_address, items, subtotal, delivery_fee, total, pricing_source, idempotency_key, status)
+        VALUES ('ord-rb-keep', 'SF-RB-1', 'أحمد', '01012345678', 'الحي', 'شارع ١', '[]'::jsonb, 100.00, 25.00, 125.00, 'server', 'rb-idem-1', 'delivered');
+      `);
+
+      await conn1.query(MIGRATION_001);
+      await conn1.query(MIGRATION_002);
+      await conn1.query(MIGRATION_003);
+      await conn1.query(MIGRATION_004);
+      await conn1.query(MIGRATION_005);
+      await conn1.query(MIGRATION_006);
+
+      await conn1.query(ROLLBACK_999);
+
+      const postRollback = await conn1.query<{
+        ord_count: string;
+        prod_stock: number;
+        roles_count: string;
+        fn_count: string;
+      }>(
+        `SELECT
+           (SELECT count(*)::text FROM public.orders WHERE id = 'ord-rb-keep') AS ord_count,
+           (SELECT stock_quantity FROM public.products WHERE id = 'prod-rb-legacy') AS prod_stock,
+           (SELECT count(*)::text FROM pg_roles WHERE rolname IN ('erp_inventory_writer', 'erp_ledger_writer')) AS roles_count,
+           (SELECT count(*)::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public' AND p.proname IN (
+              'create_sales_order_atomic', 'update_customer_credit_terms_atomic', 'upsert_driver_atomic',
+              'upsert_customer_price_atomic', 'upsert_product_unit_atomic', 'erp_is_product_unit_referenced'
+            )) AS fn_count`
+      );
+      assert.deepEqual(postRollback.rows[0], {
+        ord_count: '1',
+        prod_stock: 30,
+        roles_count: '0',
+        fn_count: '0',
+      });
+
+      // Re-apply 001..006 cleanly after rollback
+      await conn1.query(MIGRATION_001);
+      await conn1.query(MIGRATION_002);
+      await conn1.query(MIGRATION_003);
+      await conn1.query(MIGRATION_004);
+      await conn1.query(MIGRATION_005);
+      await conn1.query(MIGRATION_006);
+
+      const reapplied = await conn1.query<{ roles_count: string; fn_count: string }>(
+        `SELECT
+           (SELECT count(*)::text FROM pg_roles WHERE rolname IN ('erp_inventory_writer', 'erp_ledger_writer')) AS roles_count,
+           (SELECT count(*)::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public' AND p.proname IN (
+              'create_sales_order_atomic', 'update_customer_credit_terms_atomic', 'upsert_driver_atomic',
+              'upsert_customer_price_atomic', 'upsert_product_unit_atomic', 'erp_is_product_unit_referenced'
+            )) AS fn_count`
+      );
+      assert.deepEqual(reapplied.rows[0], { roles_count: '2', fn_count: '6' });
     });
   }
 );
