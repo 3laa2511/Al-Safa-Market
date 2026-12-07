@@ -20,6 +20,10 @@ const MIGRATION_003 = fs.readFileSync(
   path.join(ROOT_DIR, 'supabase/migrations/003_wholesale_rls_and_grants.sql'),
   'utf8'
 );
+const MIGRATION_004 = fs.readFileSync(
+  path.join(ROOT_DIR, 'supabase/migrations/004_phase2_review_corrections.sql'),
+  'utf8'
+);
 const ROLLBACK_999 = fs.readFileSync(
   path.join(ROOT_DIR, 'supabase/migrations/999_rollback_wholesale_additive.sql'),
   'utf8'
@@ -97,7 +101,8 @@ async function seedLegacyProductionSnapshot(db: PGlite) {
     ) VALUES
       ('prod-tea', 'شاي فاخر', 'شاي فاخر 250 جم', 'Premium Tea 250g', 'cat-dry', 120.00, 'عبوة', 0, true, true, true),
       ('prod-sugar', 'سكر أبيض', 'سكر أبيض 1 كجم', 'White Sugar 1kg', 'cat-dry', 10.00, 'كيس', 50, true, true, true),
-      ('prod-oil', 'زيت ذرة', 'زيت ذرة 1 لتر', 'Corn Oil 1L', 'cat-oil', 85.00, 'زجاجة', 40, true, true, true);
+      ('prod-oil', 'زيت ذرة', 'زيت ذرة 1 لتر', 'Corn Oil 1L', 'cat-oil', 85.00, 'زجاجة', 40, true, true, true),
+      ('prod-untracked', 'خدمة تغليف', 'تغليف خاص', 'Custom Packaging', 'cat-dry', 5.00, 'خدمة', 25, false, true, true);
 
     INSERT INTO public.orders (
       id, order_number, customer_name, customer_phone, delivery_area, delivery_address,
@@ -140,6 +145,7 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     await db.exec(MIGRATION_001);
     await db.exec(MIGRATION_002);
     await db.exec(MIGRATION_003);
+    await db.exec(MIGRATION_004);
 
     // Seed wholesale ERP staff & drivers
     await db.exec(`
@@ -203,7 +209,119 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     const unitsRes = await db.query<{ count: string }>(
       `SELECT count(*)::text FROM public.product_units WHERE is_default = true`
     );
-    assert.equal(unitsRes.rows[0].count, '3');
+    assert.equal(unitsRes.rows[0].count, '4');
+  });
+
+  it('Correction 1 & 4: creates idempotent opening_stock movements (positive/zero/untracked/rerun) and enforces single-writer cutover without touching historical orders', async () => {
+    // 1. Verify opening_stock movements exist ONLY for tracked products with positive balance (prod-sugar, prod-oil)
+    const openMoves = await db.query<{
+      product_id: string;
+      movement_type: string;
+      previous_base_qty: string;
+      quantity_delta: string;
+      new_base_qty: string;
+      reference_type: string;
+      reference_id: string;
+    }>(
+      `SELECT product_id, movement_type, previous_base_qty::text, quantity_delta::text, new_base_qty::text, reference_type, reference_id
+       FROM public.stock_movements WHERE movement_type = 'opening_stock' ORDER BY product_id`
+    );
+    assert.equal(openMoves.rows.length, 2);
+    assert.deepEqual(
+      openMoves.rows.map((r) => ({
+        product_id: r.product_id,
+        prev: r.previous_base_qty,
+        delta: r.quantity_delta,
+        next: r.new_base_qty,
+        refType: r.reference_type,
+        refId: r.reference_id,
+      })),
+      [
+        { product_id: 'prod-oil', prev: '0', delta: '40', next: '40', refType: 'migration', refId: '001_wholesale_foundation' },
+        { product_id: 'prod-sugar', prev: '0', delta: '50', next: '50', refType: 'migration', refId: '001_wholesale_foundation' },
+      ]
+    );
+
+    // Zero stock (prod-tea) and non-tracked product (prod-untracked) MUST NOT have opening_stock movements
+    const nonEligible = await db.query<{ count: string }>(
+      `SELECT count(*)::text FROM public.stock_movements WHERE product_id IN ('prod-tea', 'prod-untracked')`
+    );
+    assert.equal(nonEligible.rows[0].count, '0');
+
+    // 2. Rerun MIGRATION_004 idempotently -> still exact same 2 opening_stock rows & preserved stock balances
+    await db.exec(MIGRATION_004);
+    const afterRerunCount = await db.query<{ count: string }>(
+      `SELECT count(*)::text FROM public.stock_movements WHERE movement_type = 'opening_stock'`
+    );
+    assert.equal(afterRerunCount.rows[0].count, '2');
+
+    // Direct duplicate migration opening_stock insert blocked by partial unique index
+    await assert.rejects(
+      db.query(
+        `INSERT INTO public.stock_movements (id, product_id, movement_type, quantity_delta, previous_base_qty, new_base_qty, reference_type, reference_id, actor_uid)
+         VALUES ('stk-dup-attempt', 'prod-sugar', 'opening_stock', 50, 0, 50, 'migration', '001_wholesale_foundation', '11111111-1111-4111-8111-111111111111')`
+      ),
+      /duplicate key/
+    );
+
+    // 3. Before cutover: inventory_write_owner = 'legacy_storefront' -> wholesale stock mutations MUST BE BLOCKED
+    await assert.rejects(
+      db.query(
+        `SELECT public.receive_stock_purchase_atomic($1::uuid, 'Supplier', 'INV', $2::jsonb, 'Blocked pre-cutover', 'idem-pre-cutover-blocked')`,
+        [UID_WAREHOUSE, JSON.stringify([{ productId: 'prod-tea', quantity: 1, unitCostPiasters: 100 }])]
+      ),
+      /INVENTORY_OWNED_BY_LEGACY_OR_FROZEN:legacy_storefront/
+    );
+
+    // Meanwhile legacy submit_order_atomic continues working while legacy_storefront owns inventory (prod-oil 40 -> 38)
+    await db.query(
+      `SELECT public.submit_order_atomic('ord-legacy-live', 'SF-261206-9001', 'idem-legacy-live', 'عميل قديم', '01055556666', 'وسط البلد', 'شارع 9', '', '', '', $1::jsonb, 170.00, 25.50, 195.50, '[]'::jsonb)`,
+      [JSON.stringify([{ productId: 'prod-oil', quantity: 2 }])]
+    );
+    const oilMid = await db.query<{ stock_quantity: number; base_stock_quantity: string }>(
+      `SELECT stock_quantity, base_stock_quantity::text FROM public.products WHERE id = 'prod-oil'`
+    );
+    assert.equal(oilMid.rows[0].stock_quantity, 38);
+    assert.equal(oilMid.rows[0].base_stock_quantity, '40');
+
+    // 4. Execute one-way cutover (syncs prod-oil 40 -> 38 delta=-2 into stock_movements and flips owner -> 'wholesale_erp')
+    const cutoverRes = await db.query<{ res: any }>(
+      `SELECT public.cutover_legacy_to_wholesale_inventory_atomic($1::uuid) AS res`,
+      [UID_OWNER]
+    );
+    assert.equal(cutoverRes.rows[0].res.alreadyCutOver, false);
+    assert.equal(cutoverRes.rows[0].res.inventoryWriteOwner, 'wholesale_erp');
+    assert.equal(cutoverRes.rows[0].res.reconciledProductCount, 1);
+
+    // Rerun cutover is idempotent
+    const cutoverDup = await db.query<{ res: any }>(
+      `SELECT public.cutover_legacy_to_wholesale_inventory_atomic($1::uuid) AS res`,
+      [UID_OWNER]
+    );
+    assert.equal(cutoverDup.rows[0].res.alreadyCutOver, true);
+
+    // Restore prod-oil back to 40 so downstream tests start cleanly at 40
+    await db.query(
+      `SELECT public.adjust_stock_atomic($1::uuid, 'prod-oil', 2, 'Restore test baseline after cutover check', 'manual_adjustment', false, 'idem-cutover-oil-restore')`,
+      [UID_WAREHOUSE]
+    );
+
+    // Legacy submit_order_atomic is now retired and cannot mutate inventory after cutover
+    await assert.rejects(
+      db.query(
+        `SELECT public.submit_order_atomic('ord-legacy-after', 'SF-261206-9002', 'idem-legacy-after', 'عميل', '01055556666', 'وسط', 'شارع 9', '', '', '', $1::jsonb, 85.00, 25.50, 110.50, '[]'::jsonb)`,
+        [JSON.stringify([{ productId: 'prod-oil', quantity: 1 }])]
+      ),
+      /LEGACY_ORDERING_RETIRED:wholesale_erp/
+    );
+
+    // Historical legacy orders remain readable and unmodified
+    const legacyTotals = await db.query<{ id: string; total: string }>(
+      `SELECT id, total::text FROM public.orders WHERE id IN ('ord-legacy-1', 'ord-legacy-live') ORDER BY id`
+    );
+    assert.equal(legacyTotals.rows.length, 2);
+    assert.equal(legacyTotals.rows[0].total, '195.50');
+    assert.equal(legacyTotals.rows[1].total, '195.50');
   });
 
   it('Deliverables 8 & 9: executes full wholesale stock receive -> carton+custom price invoice -> driver collection -> pending handover -> accountant reconciliation -> return & cancellation', async () => {
@@ -640,6 +758,7 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       await cleanDb.exec(MIGRATION_001);
       await cleanDb.exec(MIGRATION_002);
       await cleanDb.exec(MIGRATION_003);
+      await cleanDb.exec(MIGRATION_004);
       await cleanDb.exec(ROLLBACK_999);
 
       const legacyOrd = await cleanDb.query<{ count: string }>(

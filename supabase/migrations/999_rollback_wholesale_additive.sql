@@ -45,6 +45,8 @@ DROP FUNCTION IF EXISTS public.adjust_stock_atomic(uuid, text, bigint, text, tex
 DROP FUNCTION IF EXISTS public.receive_stock_purchase_atomic(uuid, text, text, jsonb, text, text);
 DROP FUNCTION IF EXISTS public.create_customer_atomic(uuid, text, text, text, text, text, text, text, bigint, integer, bigint, text, text);
 DROP FUNCTION IF EXISTS public.reconcile_customer_balance(uuid, text);
+DROP FUNCTION IF EXISTS public.cutover_legacy_to_wholesale_inventory_atomic(uuid);
+DROP FUNCTION IF EXISTS public.assert_inventory_owned_by_wholesale();
 DROP FUNCTION IF EXISTS public.assert_erp_actor_permission(uuid, text[]);
 
 -- 2. Drop Views

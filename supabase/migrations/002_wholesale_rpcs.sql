@@ -52,6 +52,25 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.assert_inventory_owned_by_wholesale()
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_owner text;
+BEGIN
+  SELECT to_jsonb(s)->>'inventory_write_owner' INTO v_owner
+  FROM public.store_settings s
+  WHERE s.id = 'main';
+
+  IF v_owner IS NOT NULL AND v_owner <> 'wholesale_erp' THEN
+    RAISE EXCEPTION 'INVENTORY_OWNED_BY_LEGACY_OR_FROZEN:%', v_owner;
+  END IF;
+END;
+$$;
+
 -- ----------------------------------------------------------------------------
 -- Helper 2: Reconcile Cached Customer Balance from Immutable Sub-Ledger
 -- ----------------------------------------------------------------------------
@@ -172,6 +191,7 @@ BEGIN
   );
 
   IF COALESCE(trim(p_idempotency_key), '') <> '' THEN
+    PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
     SELECT response INTO v_existing_resp
     FROM public.erp_idempotency_keys
     WHERE idempotency_key = p_idempotency_key;
@@ -308,12 +328,16 @@ BEGIN
     RAISE EXCEPTION 'IDEMPOTENCY_KEY_REQUIRED';
   END IF;
 
+  PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
+
   SELECT response INTO v_existing_resp
   FROM public.erp_idempotency_keys
   WHERE idempotency_key = p_idempotency_key;
   IF FOUND THEN
     RETURN v_existing_resp || jsonb_build_object('deduplicated', true);
   END IF;
+
+  PERFORM public.assert_inventory_owned_by_wholesale();
 
   IF COALESCE(trim(p_supplier_name), '') = '' OR jsonb_typeof(p_items) <> 'array' OR jsonb_array_length(p_items) = 0 THEN
     RAISE EXCEPTION 'INVALID_PURCHASE_INPUT';
@@ -467,12 +491,16 @@ BEGIN
     RAISE EXCEPTION 'IDEMPOTENCY_KEY_REQUIRED';
   END IF;
 
+  PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
+
   SELECT response INTO v_existing_resp
   FROM public.erp_idempotency_keys
   WHERE idempotency_key = p_idempotency_key;
   IF FOUND THEN
     RETURN v_existing_resp || jsonb_build_object('deduplicated', true);
   END IF;
+
+  PERFORM public.assert_inventory_owned_by_wholesale();
 
   IF p_delta_base_qty = 0 OR COALESCE(trim(p_reason), '') = '' THEN
     RAISE EXCEPTION 'INVALID_STOCK_ADJUSTMENT';
@@ -625,6 +653,8 @@ BEGIN
     RAISE EXCEPTION 'IDEMPOTENCY_KEY_REQUIRED';
   END IF;
 
+  PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
+
   SELECT * INTO v_existing_inv
   FROM public.invoices
   WHERE idempotency_key = p_idempotency_key
@@ -644,6 +674,8 @@ BEGIN
       'remainingPiasters', v_existing_inv.remaining_piasters
     );
   END IF;
+
+  PERFORM public.assert_inventory_owned_by_wholesale();
 
   IF jsonb_typeof(p_items) <> 'array' OR jsonb_array_length(p_items) = 0 OR jsonb_array_length(p_items) > 100 THEN
     RAISE EXCEPTION 'INVALID_INVOICE_ITEMS';
@@ -1075,6 +1107,8 @@ BEGIN
     RAISE EXCEPTION 'IDEMPOTENCY_KEY_REQUIRED';
   END IF;
 
+  PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
+
   SELECT * INTO v_existing_pay
   FROM public.payments
   WHERE idempotency_key = p_idempotency_key
@@ -1234,6 +1268,8 @@ BEGIN
     RAISE EXCEPTION 'IDEMPOTENCY_KEY_REQUIRED';
   END IF;
 
+  PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
+
   SELECT * INTO v_existing_del
   FROM public.deliveries
   WHERE idempotency_key = p_idempotency_key
@@ -1340,6 +1376,8 @@ BEGIN
   IF COALESCE(trim(p_idempotency_key), '') = '' THEN
     RAISE EXCEPTION 'IDEMPOTENCY_KEY_REQUIRED';
   END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
 
   SELECT response INTO v_existing_resp
   FROM public.erp_idempotency_keys
@@ -1475,6 +1513,8 @@ BEGIN
     RAISE EXCEPTION 'IDEMPOTENCY_KEY_REQUIRED';
   END IF;
 
+  PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
+
   SELECT * INTO v_existing
   FROM public.driver_cash_handovers
   WHERE idempotency_key = p_idempotency_key
@@ -1599,6 +1639,8 @@ BEGIN
   IF COALESCE(trim(p_idempotency_key), '') = '' THEN
     RAISE EXCEPTION 'IDEMPOTENCY_KEY_REQUIRED';
   END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
 
   SELECT response INTO v_existing_resp
   FROM public.erp_idempotency_keys
@@ -1813,12 +1855,16 @@ BEGIN
     RAISE EXCEPTION 'IDEMPOTENCY_KEY_REQUIRED';
   END IF;
 
+  PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
+
   SELECT response INTO v_existing_resp
   FROM public.erp_idempotency_keys
   WHERE idempotency_key = p_idempotency_key;
   IF FOUND THEN
     RETURN v_existing_resp || jsonb_build_object('deduplicated', true);
   END IF;
+
+  PERFORM public.assert_inventory_owned_by_wholesale();
 
   IF COALESCE(trim(p_reason), '') = '' THEN
     RAISE EXCEPTION 'CANCELLATION_REASON_REQUIRED';
@@ -2005,6 +2051,8 @@ BEGIN
     RAISE EXCEPTION 'IDEMPOTENCY_KEY_REQUIRED';
   END IF;
 
+  PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
+
   SELECT * INTO v_existing
   FROM public.returns
   WHERE idempotency_key = p_idempotency_key
@@ -2018,6 +2066,8 @@ BEGIN
       'returnType', v_existing.return_type
     );
   END IF;
+
+  PERFORM public.assert_inventory_owned_by_wholesale();
 
   IF p_refund_mode NOT IN ('credit_to_account', 'cash_refund') THEN
     RAISE EXCEPTION 'INVALID_REFUND_MODE';
@@ -2316,6 +2366,8 @@ BEGIN
     RAISE EXCEPTION 'IDEMPOTENCY_KEY_REQUIRED';
   END IF;
 
+  PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
+
   SELECT response INTO v_existing_resp
   FROM public.erp_idempotency_keys
   WHERE idempotency_key = p_idempotency_key;
@@ -2414,6 +2466,8 @@ BEGIN
   IF COALESCE(trim(p_idempotency_key), '') = '' THEN
     RAISE EXCEPTION 'IDEMPOTENCY_KEY_REQUIRED';
   END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('erp_idem:' || p_idempotency_key));
 
   SELECT * INTO v_existing FROM public.expenses WHERE idempotency_key = p_idempotency_key LIMIT 1;
   IF FOUND THEN
@@ -2537,6 +2591,7 @@ $$;
 -- ----------------------------------------------------------------------------
 
 REVOKE ALL ON FUNCTION public.assert_erp_actor_permission(uuid, text[]) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.assert_inventory_owned_by_wholesale() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.reconcile_customer_balance(uuid, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.create_customer_atomic(uuid, text, text, text, text, text, text, text, bigint, integer, bigint, text, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.receive_stock_purchase_atomic(uuid, text, text, jsonb, text, text) FROM PUBLIC, anon, authenticated;
@@ -2554,6 +2609,7 @@ REVOKE ALL ON FUNCTION public.record_expense_atomic(uuid, text, text, bigint, te
 REVOKE ALL ON FUNCTION public.close_cash_register_atomic(uuid, date, bigint, text) FROM PUBLIC, anon, authenticated;
 
 GRANT EXECUTE ON FUNCTION public.assert_erp_actor_permission(uuid, text[]) TO service_role;
+GRANT EXECUTE ON FUNCTION public.assert_inventory_owned_by_wholesale() TO service_role;
 GRANT EXECUTE ON FUNCTION public.reconcile_customer_balance(uuid, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.create_customer_atomic(uuid, text, text, text, text, text, text, text, bigint, integer, bigint, text, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.receive_stock_purchase_atomic(uuid, text, text, jsonb, text, text) TO service_role;

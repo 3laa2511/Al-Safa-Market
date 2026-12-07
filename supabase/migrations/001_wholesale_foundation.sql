@@ -273,6 +273,51 @@ CREATE TABLE IF NOT EXISTS public.stock_movements (
 CREATE INDEX IF NOT EXISTS idx_stock_movements_product_created
   ON public.stock_movements (product_id, created_at DESC);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_movements_single_legacy_opening
+  ON public.stock_movements (product_id)
+  WHERE movement_type = 'opening_stock' AND reference_type = 'migration';
+
+-- Idempotent opening_stock movement for every tracked legacy product with positive opening stock
+INSERT INTO public.stock_movements (
+  id,
+  product_id,
+  movement_type,
+  quantity_delta,
+  previous_base_qty,
+  new_base_qty,
+  unit_cost_piasters,
+  reference_type,
+  reference_id,
+  reason,
+  actor_uid
+)
+SELECT
+  'stk-open-legacy-' || p.id,
+  p.id,
+  'opening_stock',
+  p.base_stock_quantity,
+  0,
+  p.base_stock_quantity,
+  COALESCE(p.purchase_cost_piasters, 0),
+  'migration',
+  '001_wholesale_foundation',
+  'Initial opening stock migrated from legacy products.stock_quantity',
+  COALESCE(
+    (SELECT primary_owner_uid::text FROM public.store_meta WHERE id = 'owner_lock' AND primary_owner_uid IS NOT NULL LIMIT 1),
+    'system_migration'
+  )
+FROM public.products p
+WHERE p.track_stock = true
+  AND p.base_stock_quantity > 0
+  AND NOT EXISTS (
+    SELECT 1
+    FROM public.stock_movements sm
+    WHERE sm.product_id = p.id
+      AND sm.movement_type = 'opening_stock'
+      AND sm.reference_type = 'migration'
+  )
+ON CONFLICT DO NOTHING;
+
 -- ----------------------------------------------------------------------------
 -- 4. Wholesale Customers, Custom Prices & Immutable Sub-Ledger
 -- ----------------------------------------------------------------------------
