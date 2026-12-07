@@ -63,7 +63,8 @@ DECLARE
 BEGIN
   SELECT to_jsonb(s)->>'inventory_write_owner' INTO v_owner
   FROM public.store_settings s
-  WHERE s.id = 'main';
+  WHERE s.id = 'main'
+  FOR SHARE;
 
   IF v_owner IS NOT NULL AND v_owner <> 'wholesale_erp' THEN
     RAISE EXCEPTION 'INVENTORY_OWNED_BY_LEGACY_OR_FROZEN:%', v_owner;
@@ -406,6 +407,7 @@ BEGIN
       v_qty, v_base_qty, v_unit_cost, v_line_cost
     );
 
+    PERFORM set_config('app.erp_stock_write', 'on', true);
     UPDATE public.products
     SET
       base_stock_quantity = v_new_base,
@@ -414,6 +416,7 @@ BEGIN
       purchase_cost_piasters = CASE WHEN v_conv = 1 THEN v_unit_cost ELSE GREATEST(0, ROUND(v_unit_cost::numeric / v_conv)::bigint) END,
       updated_at = now()
     WHERE id = v_prod.id;
+    PERFORM set_config('app.erp_stock_write', 'off', true);
 
     INSERT INTO public.stock_movements (
       id, product_id, movement_type, quantity_delta, previous_base_qty, new_base_qty,
@@ -532,6 +535,7 @@ BEGIN
     END IF;
   END IF;
 
+  PERFORM set_config('app.erp_stock_write', 'on', true);
   UPDATE public.products
   SET
     base_stock_quantity = v_new_qty,
@@ -539,6 +543,7 @@ BEGIN
     is_available = (v_new_qty > 0 OR COALESCE(v_settings.allow_negative_stock, false)),
     updated_at = now()
   WHERE id = p_product_id;
+  PERFORM set_config('app.erp_stock_write', 'off', true);
 
   INSERT INTO public.stock_movements (
     id, product_id, movement_type, quantity_delta, previous_base_qty, new_base_qty,
@@ -837,6 +842,7 @@ BEGIN
         END IF;
       END IF;
 
+      PERFORM set_config('app.erp_stock_write', 'on', true);
       UPDATE public.products
       SET
         base_stock_quantity = v_new_stock,
@@ -844,6 +850,7 @@ BEGIN
         is_available = (v_new_stock > 0 OR COALESCE(v_settings.allow_negative_stock, false)),
         updated_at = now()
       WHERE id = v_prod.id;
+      PERFORM set_config('app.erp_stock_write', 'off', true);
 
       v_stock_logs := v_stock_logs || jsonb_build_array(jsonb_build_object(
         'productId', v_prod.id,
@@ -1907,6 +1914,7 @@ BEGIN
       v_prev_qty := v_prod.base_stock_quantity;
       v_new_qty := v_prev_qty + v_item.restore_base_qty;
 
+      PERFORM set_config('app.erp_stock_write', 'on', true);
       UPDATE public.products
       SET
         base_stock_quantity = v_new_qty,
@@ -1914,6 +1922,7 @@ BEGIN
         is_available = (v_new_qty > 0),
         updated_at = now()
       WHERE id = v_prod.id;
+      PERFORM set_config('app.erp_stock_write', 'off', true);
 
       INSERT INTO public.stock_movements (
         id, product_id, movement_type, quantity_delta, previous_base_qty, new_base_qty,
@@ -2145,6 +2154,7 @@ BEGIN
       v_prev_qty := v_prod.base_stock_quantity;
       IF v_restore_stock THEN
         v_new_qty := v_prev_qty + v_ret_base_qty;
+        PERFORM set_config('app.erp_stock_write', 'on', true);
         UPDATE public.products
         SET
           base_stock_quantity = v_new_qty,
@@ -2152,6 +2162,7 @@ BEGIN
           is_available = (v_new_qty > 0),
           updated_at = now()
         WHERE id = v_prod.id;
+        PERFORM set_config('app.erp_stock_write', 'off', true);
 
         INSERT INTO public.stock_movements (
           id, product_id, movement_type, quantity_delta, previous_base_qty, new_base_qty,

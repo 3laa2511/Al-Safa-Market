@@ -383,6 +383,9 @@ function createSupabaseOrderRepo(): OrderSubmissionRepo {
 
       if (error) {
         const msg = error.message || '';
+        if (msg.includes('LEGACY_ORDERING_RETIRED')) {
+          throw new ApiError(409, 'LEGACY_ORDERING_RETIRED', 'Legacy consumer ordering has been retired.');
+        }
         if (msg.includes('PRODUCT_UNAVAILABLE:') || msg.includes('INSUFFICIENT_STOCK:')) {
           const code = msg.match(/(PRODUCT_UNAVAILABLE|INSUFFICIENT_STOCK):[a-zA-Z0-9_-]+/)?.[0] || msg;
           throw new ApiError(409, code, code);

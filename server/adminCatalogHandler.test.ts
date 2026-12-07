@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildProductDbRow } from './handlers/adminCatalogHandler';
+import {
+  assertLegacyProductCreateAllowed,
+  buildProductDbRow,
+  prepareLegacyProductUpdatePayload,
+  resolveInventoryWriteOwner,
+} from './handlers/adminCatalogHandler';
+import { ApiError } from './httpTypes';
 
 test('buildProductDbRow recomputes sale_price from structured discount and overrides stale salePrice', () => {
   const row = buildProductDbRow(
@@ -104,4 +110,69 @@ test('buildProductDbRow prevents non-price editors from altering existing prices
   assert.equal(row.sale_price, 220);
   assert.equal(row.discount_type, 'fixed');
   assert.equal(row.discount_value, 30);
+});
+
+test('resolveInventoryWriteOwner defaults safely to legacy_storefront on pre-004 rows and honors cutover states', () => {
+  assert.equal(resolveInventoryWriteOwner(null), 'legacy_storefront');
+  assert.equal(resolveInventoryWriteOwner({}), 'legacy_storefront');
+  assert.equal(resolveInventoryWriteOwner({ inventory_write_owner: 'cutover_frozen' }), 'cutover_frozen');
+  assert.equal(resolveInventoryWriteOwner({ inventory_write_owner: 'wholesale_erp' }), 'wholesale_erp');
+});
+
+test('assertLegacyProductCreateAllowed permits legacy stock before cutover and blocks positive tracked stock after cutover', () => {
+  assertLegacyProductCreateAllowed({ track_stock: true, stock_quantity: 25 }, 'legacy_storefront');
+  assertLegacyProductCreateAllowed({ track_stock: true, stock_quantity: 0 }, 'wholesale_erp');
+  assertLegacyProductCreateAllowed({ track_stock: false, stock_quantity: null }, 'wholesale_erp');
+
+  assert.throws(
+    () => assertLegacyProductCreateAllowed({ track_stock: true, stock_quantity: 10 }, 'wholesale_erp'),
+    (err: unknown) => err instanceof ApiError && err.statusCode === 409 && err.code === 'LEGACY_STOCK_WRITE_RETIRED'
+  );
+  assert.throws(
+    () => assertLegacyProductCreateAllowed({ track_stock: true, stock_quantity: 1 }, 'cutover_frozen'),
+    (err: unknown) => err instanceof ApiError && err.statusCode === 409 && err.code === 'LEGACY_STOCK_WRITE_RETIRED'
+  );
+});
+
+test('prepareLegacyProductUpdatePayload blocks stock edits post-cutover and strips stock columns on non-stock metadata edits', () => {
+  const existing = { stock_quantity: 40, track_stock: true, is_available: true };
+  const candidate = {
+    name: 'زيت ذرة محدث',
+    stock_quantity: 40,
+    track_stock: true,
+    is_available: true,
+  };
+
+  // Pre-cutover preserves legacy stock update behavior
+  assert.equal(
+    prepareLegacyProductUpdatePayload({ ...candidate, stock_quantity: 99 }, existing, 'legacy_storefront').stock_quantity,
+    99
+  );
+
+  // Post-cutover metadata edit with unchanged stock strips stock columns cleanly
+  const sanitized = prepareLegacyProductUpdatePayload(candidate, existing, 'wholesale_erp');
+  assert.equal('stock_quantity' in sanitized, false);
+  assert.equal('track_stock' in sanitized, false);
+  assert.equal('is_available' in sanitized, false);
+  assert.equal(sanitized.name, 'زيت ذرة محدث');
+
+  // Post-cutover stock quantity mutation or track_stock toggle is rejected with 409
+  assert.throws(
+    () =>
+      prepareLegacyProductUpdatePayload(
+        { ...candidate, stock_quantity: 99 },
+        existing,
+        'wholesale_erp'
+      ),
+    (err: unknown) => err instanceof ApiError && err.statusCode === 409 && err.code === 'LEGACY_STOCK_WRITE_RETIRED'
+  );
+  assert.throws(
+    () =>
+      prepareLegacyProductUpdatePayload(
+        { ...candidate, track_stock: false },
+        existing,
+        'cutover_frozen'
+      ),
+    (err: unknown) => err instanceof ApiError && err.statusCode === 409 && err.code === 'LEGACY_STOCK_WRITE_RETIRED'
+  );
 });

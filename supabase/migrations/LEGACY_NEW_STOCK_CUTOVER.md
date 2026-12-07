@@ -46,3 +46,33 @@ Instead, `store_settings.inventory_write_owner` enforces **strict single-writer 
 ## 3. Legacy Orders & Historical Financial Integrity
 - All legacy `public.orders` rows (their `order_number`, `items`, `original_subtotal`, `coupon_discount`, `subtotal`, `delivery_fee`, `total`, `status`, and `status_history`) remain completely untouched and readable.
 - Wholesale `public.invoices` is a distinct table; Phase 2 and Phase 3 never rewrite historical `orders.total` or merge consumer orders into wholesale customer ledgers automatically.
+
+---
+
+## 4. Cutover Lock-Order & Transaction Lifecycle
+
+### Why Unsynchronized Ownership Reads Race
+If a legacy checkout (`submit_order_atomic`) reads `store_settings.inventory_write_owner` without a conflicting row lock while `cutover_legacy_to_wholesale_inventory_atomic` locks `store_settings` `FOR UPDATE`, the legacy transaction could read `'legacy_storefront'`, pause before updating `products`, let cutover commit `'wholesale_erp'`, and then decrement `products.stock_quantity` after cutover—violating the single-writer invariant.
+
+### Strict Global Lock Hierarchy (Deadlock-Free)
+All inventory-writing transactions and the cutover procedure obey the following total lock order:
+1. **`public.store_settings` (`id = 'main'`)** — acquired **FIRST**:
+   - **Concurrent Legacy Writers** (`submit_order_atomic` and the `trg_guard_products_inventory_owner` trigger on `products`): acquire **`FOR SHARE` (`RowShareLock`)** before checking `inventory_write_owner = 'legacy_storefront'` and hold it until transaction `COMMIT` or `ROLLBACK`. Multiple consumer checkouts run concurrently without blocking each other on `store_settings`.
+   - **Concurrent Wholesale ERP Writers** (`assert_inventory_owned_by_wholesale()`): acquire **`FOR SHARE` (`RowShareLock`)** before checking `inventory_write_owner = 'wholesale_erp'` and hold it until transaction `COMMIT` or `ROLLBACK`.
+   - **Cutover Transition** (`cutover_legacy_to_wholesale_inventory_atomic`): acquires **`FOR UPDATE`** (which conflicts with `FOR SHARE`).
+2. **`public.coupons`** (`FOR UPDATE`, legacy checkout only) / **`public.customers`** (`FOR UPDATE`, wholesale ERP only).
+3. **`public.products`** — locked **`FOR UPDATE` in ascending `id` order**.
+
+### Transaction Lifecycle Under Concurrent Races
+1. **In-flight legacy writer started before cutover**:
+   - `T_legacy` acquires `FOR SHARE` on `store_settings ('main')` and holds it across coupon validation, product stock deduction, and order insertion.
+   - `T_cutover` requests `FOR UPDATE` on `store_settings ('main')` and **blocks** until `T_legacy` finishes and commits (or rolls back).
+   - Once `T_legacy` commits, `T_cutover` acquires `FOR UPDATE`, locks all `products` in ascending `id` order, observes `T_legacy`'s exact committed `stock_quantity`, posts any reconciled delta to `stock_movements` + `base_stock_quantity`, flips `inventory_write_owner = 'wholesale_erp'`, and commits.
+2. **New legacy writer arriving during or after cutover**:
+   - `T_cutover` already holds `FOR UPDATE` on `store_settings ('main')`.
+   - `T_new_legacy` tries `SELECT ... FROM store_settings WHERE id = 'main' FOR SHARE` and **blocks** before touching coupons, products, or orders.
+   - When `T_cutover` commits `inventory_write_owner = 'wholesale_erp'`, under PostgreSQL `READ COMMITTED` isolation `T_new_legacy` re-fetches the newly committed `store_settings` row, sees `'wholesale_erp'`, and immediately aborts with `LEGACY_ORDERING_RETIRED:wholesale_erp` (or `LEGACY_INVENTORY_WRITE_BLOCKED:wholesale_erp`).
+3. **Direct Admin Catalog Stock Writes (`server/handlers/adminCatalogHandler.ts` + DB trigger)**:
+   - Server-side handlers check `store_settings.inventory_write_owner` (defaulting safely to `'legacy_storefront'` on pre-migration databases) and reject direct legacy stock initialization (`POST`), stock/track_stock mutations (`PATCH`), availability overrides on tracked goods, and demo catalog stock seeds with HTTP `409 LEGACY_STOCK_WRITE_RETIRED` once frozen or cut over.
+   - Database trigger `trg_guard_products_inventory_owner` (`BEFORE INSERT OR UPDATE ON public.products`) provides defense-in-depth with zero bidirectional stock syncing: it permits only audited ERP RPCs flagged with transaction-local `app.erp_stock_write = 'on'`, forbids direct `base_stock_quantity` tampering (`DIRECT_BASE_STOCK_MUTATION_FORBIDDEN`), and blocks non-ERP `stock_quantity` writes post-cutover via `FOR SHARE` check on `store_settings ('main')`.
+

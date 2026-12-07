@@ -273,16 +273,35 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       /INVENTORY_OWNED_BY_LEGACY_OR_FROZEN:legacy_storefront/
     );
 
-    // Meanwhile legacy submit_order_atomic continues working while legacy_storefront owns inventory (prod-oil 40 -> 38)
-    await db.query(
-      `SELECT public.submit_order_atomic('ord-legacy-live', 'SF-261206-9001', 'idem-legacy-live', 'عميل قديم', '01055556666', 'وسط البلد', 'شارع 9', '', '', '', $1::jsonb, 170.00, 25.50, 195.50, '[]'::jsonb)`,
-      [JSON.stringify([{ productId: 'prod-oil', quantity: 2 }])]
-    );
+    // Verify submit_order_atomic acquires RowShareLock (FOR SHARE) on store_settings during its transaction
+    await db.exec('BEGIN');
+    try {
+      await db.query(
+        `SELECT public.submit_order_atomic('ord-legacy-live', 'SF-261206-9001', 'idem-legacy-live', 'عميل قديم', '01055556666', 'وسط البلد', 'شارع 9', '', '', '', $1::jsonb, 170.00, 25.50, 195.50, '[]'::jsonb)`,
+        [JSON.stringify([{ productId: 'prod-oil', quantity: 2 }])]
+      );
+      const lockModes = await db.query<{ mode: string }>(
+        `SELECT mode FROM pg_locks WHERE relation = 'public.store_settings'::regclass AND pid = pg_backend_pid()`
+      );
+      assert.equal(
+        lockModes.rows.some((r) => r.mode === 'RowShareLock'),
+        true,
+        'submit_order_atomic must hold RowShareLock (FOR SHARE) on store_settings until commit'
+      );
+      await db.exec('COMMIT');
+    } catch (e) {
+      await db.exec('ROLLBACK');
+      throw e;
+    }
+
     const oilMid = await db.query<{ stock_quantity: number; base_stock_quantity: string }>(
       `SELECT stock_quantity, base_stock_quantity::text FROM public.products WHERE id = 'prod-oil'`
     );
     assert.equal(oilMid.rows[0].stock_quantity, 38);
     assert.equal(oilMid.rows[0].base_stock_quantity, '40');
+
+    // Direct legacy admin UPDATE on stock_quantity works while inventory_write_owner = 'legacy_storefront'
+    await db.query(`UPDATE public.products SET stock_quantity = 38 WHERE id = 'prod-oil'`);
 
     // 4. Execute one-way cutover (syncs prod-oil 40 -> 38 delta=-2 into stock_movements and flips owner -> 'wholesale_erp')
     const cutoverRes = await db.query<{ res: any }>(
@@ -313,6 +332,23 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
         [JSON.stringify([{ productId: 'prod-oil', quantity: 1 }])]
       ),
       /LEGACY_ORDERING_RETIRED:wholesale_erp/
+    );
+
+    // Direct legacy UPDATE/INSERT of tracked stock_quantity & direct base_stock_quantity mutation are blocked at DB trigger level
+    await assert.rejects(
+      db.query(`UPDATE public.products SET stock_quantity = 999 WHERE id = 'prod-oil'`),
+      /LEGACY_INVENTORY_WRITE_BLOCKED:wholesale_erp/
+    );
+    await assert.rejects(
+      db.query(`UPDATE public.products SET base_stock_quantity = 999 WHERE id = 'prod-oil'`),
+      /DIRECT_BASE_STOCK_MUTATION_FORBIDDEN/
+    );
+    await assert.rejects(
+      db.query(
+        `INSERT INTO public.products (id, name, category_id, price, stock_quantity, track_stock, is_active, is_available)
+         VALUES ('prod-legacy-post-cutover', 'Blocked Direct Stock', 'cat-dry', 10.00, 15, true, true, true)`
+      ),
+      /LEGACY_INVENTORY_WRITE_BLOCKED:wholesale_erp/
     );
 
     // Historical legacy orders remain readable and unmodified
@@ -670,11 +706,15 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     );
     const raceCustId = custRes.rows[0].res.customerId as string;
 
-    // Product prod-race with exact 10 pieces at 1000 piasters each
+    // Product prod-race created with 0 stock and funded via wholesale ERP adjust_stock_atomic to 10 pieces
     await db.exec(`
       INSERT INTO public.products (id, name, category_id, price, wholesale_price_piasters, base_stock_quantity, stock_quantity, track_stock, is_active, is_available)
-      VALUES ('prod-race', 'Race Item', 'cat-dry', 10.00, 1000, 10, 10, true, true, true);
+      VALUES ('prod-race', 'Race Item', 'cat-dry', 10.00, 1000, 0, 0, true, true, false);
     `);
+    await db.query(
+      `SELECT public.adjust_stock_atomic($1::uuid, 'prod-race', 10, 'Initial race fixture stock', 'opening_stock', false, 'idem-race-seed')`,
+      [UID_WAREHOUSE]
+    );
 
     // Race A: 3 concurrent invoice requests each wanting 4 pieces (12 total requested, only 10 in stock)
     const stockRaces = await Promise.allSettled([

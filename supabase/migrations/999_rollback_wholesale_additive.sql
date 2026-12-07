@@ -78,6 +78,8 @@ DROP TABLE IF EXISTS public.product_units;
 DROP TABLE IF EXISTS public.erp_idempotency_keys;
 
 -- 4. Drop RLS Role Helper & Trigger Functions after dependent policies/tables are gone
+DROP TRIGGER IF EXISTS trg_guard_products_inventory_owner ON public.products;
+DROP FUNCTION IF EXISTS public.guard_legacy_product_stock_writes();
 DROP FUNCTION IF EXISTS public.current_active_erp_role();
 DROP FUNCTION IF EXISTS public.erp_guard_invoice_mutation();
 DROP FUNCTION IF EXISTS public.erp_guard_customer_cached_aggregates();

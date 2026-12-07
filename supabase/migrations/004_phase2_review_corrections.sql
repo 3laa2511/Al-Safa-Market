@@ -86,7 +86,8 @@ DECLARE
 BEGIN
   SELECT inventory_write_owner INTO v_owner
   FROM public.store_settings
-  WHERE id = 'main';
+  WHERE id = 'main'
+  FOR SHARE;
 
   IF COALESCE(v_owner, 'legacy_storefront') <> 'wholesale_erp' THEN
     RAISE EXCEPTION 'INVENTORY_OWNED_BY_LEGACY_OR_FROZEN:%', COALESCE(v_owner, 'legacy_storefront');
@@ -146,12 +147,14 @@ BEGIN
     v_delta := v_target_base - v_prod.base_stock_quantity;
 
     IF v_delta <> 0 AND v_prod.track_stock = true THEN
+      PERFORM set_config('app.erp_stock_write', 'on', true);
       UPDATE public.products
       SET
         base_stock_quantity = v_target_base,
         is_available = (v_target_base > 0),
         updated_at = now()
       WHERE id = v_prod.id;
+      PERFORM set_config('app.erp_stock_write', 'off', true);
 
       INSERT INTO public.stock_movements (
         id, product_id, movement_type, quantity_delta, previous_base_qty, new_base_qty,
@@ -239,7 +242,15 @@ DECLARE
   v_qty integer;
   v_next_stock integer;
 BEGIN
-  SELECT inventory_write_owner INTO v_owner FROM public.store_settings WHERE id = 'main';
+  -- Acquire FOR SHARE BEFORE reading ownership or touching coupons/products.
+  -- Held until commit/rollback so cutover's FOR UPDATE waits for in-flight
+  -- legacy writers, and new legacy writers block until cutover finishes and
+  -- immediately reject under READ COMMITTED once owner = 'wholesale_erp'.
+  SELECT inventory_write_owner INTO v_owner
+  FROM public.store_settings
+  WHERE id = 'main'
+  FOR SHARE;
+
   IF COALESCE(v_owner, 'legacy_storefront') <> 'legacy_storefront' THEN
     RAISE EXCEPTION 'LEGACY_ORDERING_RETIRED:%', COALESCE(v_owner, 'wholesale_erp');
   END IF;
@@ -341,7 +352,66 @@ END;
 $$;
 
 -- ----------------------------------------------------------------------------
--- 4. Lock Down New Helper Privileges
+-- 4. Single-Writer Trigger Guard on public.products (NO Bidirectional Sync)
+-- Blocks direct legacy stock writes (e.g. adminCatalogHandler or raw UPDATE)
+-- after cutover and prevents tampering with base_stock_quantity outside ERP RPCs.
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.guard_legacy_product_stock_writes()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_owner text;
+BEGIN
+  IF current_setting('app.erp_stock_write', true) = 'on' THEN
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.track_stock = true AND (COALESCE(NEW.stock_quantity, 0) <> 0 OR COALESCE(NEW.base_stock_quantity, 0) <> 0) THEN
+      SELECT inventory_write_owner INTO v_owner
+      FROM public.store_settings
+      WHERE id = 'main'
+      FOR SHARE;
+
+      IF COALESCE(v_owner, 'legacy_storefront') <> 'legacy_storefront' THEN
+        RAISE EXCEPTION 'LEGACY_INVENTORY_WRITE_BLOCKED:%', COALESCE(v_owner, 'wholesale_erp');
+      END IF;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- UPDATE path
+  IF NEW.base_stock_quantity IS DISTINCT FROM OLD.base_stock_quantity THEN
+    RAISE EXCEPTION 'DIRECT_BASE_STOCK_MUTATION_FORBIDDEN';
+  END IF;
+
+  IF (NEW.stock_quantity IS DISTINCT FROM OLD.stock_quantity)
+     OR (OLD.track_stock = true AND NEW.track_stock IS DISTINCT FROM OLD.track_stock) THEN
+    SELECT inventory_write_owner INTO v_owner
+    FROM public.store_settings
+    WHERE id = 'main'
+    FOR SHARE;
+
+    IF COALESCE(v_owner, 'legacy_storefront') <> 'legacy_storefront' THEN
+      RAISE EXCEPTION 'LEGACY_INVENTORY_WRITE_BLOCKED:%', COALESCE(v_owner, 'wholesale_erp');
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_guard_products_inventory_owner ON public.products;
+CREATE TRIGGER trg_guard_products_inventory_owner
+  BEFORE INSERT OR UPDATE ON public.products
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_legacy_product_stock_writes();
+
+-- ----------------------------------------------------------------------------
+-- 5. Lock Down New Helper Privileges
 -- ----------------------------------------------------------------------------
 REVOKE ALL ON FUNCTION public.assert_inventory_owned_by_wholesale() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.cutover_legacy_to_wholesale_inventory_atomic(uuid) FROM PUBLIC, anon, authenticated;

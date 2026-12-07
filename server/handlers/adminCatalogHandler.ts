@@ -189,6 +189,95 @@ export function buildProductDbRow(
   return row;
 }
 
+export type InventoryWriteOwner = 'legacy_storefront' | 'cutover_frozen' | 'wholesale_erp';
+
+export function resolveInventoryWriteOwner(settingsRow?: Record<string, unknown> | null): InventoryWriteOwner {
+  const raw = settingsRow?.inventory_write_owner;
+  if (raw === 'cutover_frozen' || raw === 'wholesale_erp') {
+    return raw;
+  }
+  return 'legacy_storefront';
+}
+
+export function assertLegacyProductCreateAllowed(
+  row: Record<string, unknown>,
+  inventoryWriteOwner: InventoryWriteOwner
+): void {
+  if (inventoryWriteOwner === 'legacy_storefront') return;
+  const trackStock = Boolean(row.track_stock);
+  const stockQty = row.stock_quantity === null || row.stock_quantity === undefined ? 0 : Number(row.stock_quantity);
+  if (trackStock && stockQty !== 0) {
+    throw new ApiError(
+      409,
+      'LEGACY_STOCK_WRITE_RETIRED',
+      'Direct legacy stock initialization is retired after wholesale cutover; create with 0 stock and receive inventory via wholesale ERP.'
+    );
+  }
+}
+
+export function prepareLegacyProductUpdatePayload(
+  row: Record<string, unknown>,
+  existingProduct: Record<string, unknown> | null | undefined,
+  inventoryWriteOwner: InventoryWriteOwner
+): Record<string, unknown> {
+  if (inventoryWriteOwner === 'legacy_storefront') {
+    return row;
+  }
+
+  const prevTrack = Boolean(existingProduct?.track_stock);
+  const nextTrack = Boolean(row.track_stock);
+  const prevQty =
+    existingProduct?.stock_quantity === null || existingProduct?.stock_quantity === undefined
+      ? null
+      : Number(existingProduct.stock_quantity);
+  const nextQty =
+    row.stock_quantity === null || row.stock_quantity === undefined
+      ? null
+      : Number(row.stock_quantity);
+
+  if (prevTrack !== nextTrack || prevQty !== nextQty) {
+    throw new ApiError(
+      409,
+      'LEGACY_STOCK_WRITE_RETIRED',
+      'Direct legacy stock edits are retired after wholesale cutover; use wholesale stock adjustment or purchase receiving.'
+    );
+  }
+
+  const sanitized = { ...row };
+  delete sanitized.stock_quantity;
+  delete sanitized.track_stock;
+  if (prevTrack) {
+    delete sanitized.is_available;
+  }
+  return sanitized;
+}
+
+async function fetchCurrentInventoryWriteOwner(
+  supabase: ReturnType<typeof getSupabaseAdmin>
+): Promise<InventoryWriteOwner> {
+  const { data } = await supabase
+    .from('store_settings')
+    .select('*')
+    .eq('id', 'main')
+    .maybeSingle();
+  return resolveInventoryWriteOwner(data as Record<string, unknown> | null);
+}
+
+function mapCatalogStockDbError(error: { code?: string; message?: string }, fallbackCode: string): never {
+  const msg = error.message || '';
+  if (msg.includes('LEGACY_INVENTORY_WRITE_BLOCKED') || msg.includes('DIRECT_BASE_STOCK_MUTATION_FORBIDDEN')) {
+    throw new ApiError(
+      409,
+      'LEGACY_STOCK_WRITE_RETIRED',
+      'Direct legacy stock writes are blocked after wholesale inventory cutover.'
+    );
+  }
+  if (error.code === '23503') {
+    throw new ApiError(400, 'INVALID_CATEGORY_ID', 'Selected category does not exist.');
+  }
+  throw new ApiError(500, fallbackCode, msg);
+}
+
 export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Promise<void> {
   if (!['POST', 'PATCH', 'DELETE'].includes(req.method || '')) {
     res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
@@ -374,13 +463,12 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
         const input = (body.payload || {}) as Omit<Product, 'id' | 'createdAt' | 'updatedAt'>;
         const id = makeSafeId('prod');
         const row = buildProductDbRow(input, id, true, canEditPrices);
+        const inventoryOwner = await fetchCurrentInventoryWriteOwner(supabase);
+        assertLegacyProductCreateAllowed(row, inventoryOwner);
 
         const { error } = await supabase.from('products').insert(row);
         if (error) {
-          if (error.code === '23503') {
-            throw new ApiError(400, 'INVALID_CATEGORY_ID', 'Selected category does not exist.');
-          }
-          throw new ApiError(500, 'PRODUCT_CREATE_FAILED', error.message);
+          mapCatalogStockDbError(error, 'PRODUCT_CREATE_FAILED');
         }
 
         await writeAuditLog(supabase, {
@@ -449,13 +537,30 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
           const patch = (body.payload || {}) as Partial<Product>;
           const updateRow: Record<string, unknown> = { updated_at: new Date().toISOString() };
           if (typeof patch.isActive === 'boolean') updateRow.is_active = patch.isActive;
-          if (typeof patch.isAvailable === 'boolean') updateRow.is_available = patch.isAvailable;
+          if (typeof patch.isAvailable === 'boolean') {
+            const inventoryOwner = await fetchCurrentInventoryWriteOwner(supabase);
+            if (inventoryOwner !== 'legacy_storefront') {
+              const { data: prodMeta } = await supabase
+                .from('products')
+                .select('track_stock')
+                .eq('id', id)
+                .maybeSingle();
+              if (prodMeta?.track_stock) {
+                throw new ApiError(
+                  409,
+                  'LEGACY_STOCK_WRITE_RETIRED',
+                  'Availability of stock-tracked products is managed by wholesale ERP inventory after cutover.'
+                );
+              }
+            }
+            updateRow.is_available = patch.isAvailable;
+          }
           if (typeof patch.isFeatured === 'boolean') updateRow.is_featured = patch.isFeatured;
           if (typeof patch.isPopular === 'boolean') updateRow.is_popular = patch.isPopular;
           if (typeof patch.isNew === 'boolean') updateRow.is_new = patch.isNew;
 
           const { error } = await supabase.from('products').update(updateRow).eq('id', id);
-          if (error) throw new ApiError(500, 'PRODUCT_FLAGS_UPDATE_FAILED', error.message);
+          if (error) mapCatalogStockDbError(error, 'PRODUCT_FLAGS_UPDATE_FAILED');
 
           res.status(200).json({ ok: true });
           return;
@@ -485,11 +590,19 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
             if (error) throw new ApiError(500, 'BULK_UPDATE_FAILED', error.message);
           } else if (bulkAction.type === 'availability') {
             requireAnyPermission(admin, ['manageProducts']);
+            const inventoryOwner = await fetchCurrentInventoryWriteOwner(supabase);
+            if (inventoryOwner !== 'legacy_storefront') {
+              throw new ApiError(
+                409,
+                'LEGACY_STOCK_WRITE_RETIRED',
+                'Bulk availability overrides are retired after wholesale inventory cutover.'
+              );
+            }
             const { error } = await supabase
               .from('products')
               .update({ is_available: Boolean(bulkAction.isAvailable), updated_at: new Date().toISOString() })
               .in('id', ids);
-            if (error) throw new ApiError(500, 'BULK_UPDATE_FAILED', error.message);
+            if (error) mapCatalogStockDbError(error, 'BULK_UPDATE_FAILED');
           } else if (bulkAction.type === 'discount_percent') {
             requireAnyPermission(admin, ['managePrices', 'manageProducts']);
             const pct = Math.max(0, Math.min(95, Number(bulkAction.percent) || 0));
@@ -541,25 +654,30 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
         const id = String(body.id || '').trim();
         if (!isValidDocId(id)) throw new ApiError(400, 'INVALID_ID', 'Valid product id required.');
         const input = (body.payload || {}) as Omit<Product, 'id' | 'createdAt' | 'updatedAt'>;
-        const { data: existingProd } = await supabase
-          .from('products')
-          .select('price, sale_price, discount_type, discount_value, discount_start_at, discount_end_at')
-          .eq('id', id)
-          .maybeSingle();
+        const [{ data: existingProd }, inventoryOwner] = await Promise.all([
+          supabase
+            .from('products')
+            .select('price, sale_price, discount_type, discount_value, discount_start_at, discount_end_at, stock_quantity, track_stock, is_available')
+            .eq('id', id)
+            .maybeSingle(),
+          fetchCurrentInventoryWriteOwner(supabase),
+        ]);
 
-        const row = buildProductDbRow(
+        const rawRow = buildProductDbRow(
           input,
           id,
           false,
           canEditPrices,
           existingProd as Record<string, unknown> | null
         );
+        const row = prepareLegacyProductUpdatePayload(
+          rawRow,
+          existingProd as Record<string, unknown> | null,
+          inventoryOwner
+        );
         const { error } = await supabase.from('products').update(row).eq('id', id);
         if (error) {
-          if (error.code === '23503') {
-            throw new ApiError(400, 'INVALID_CATEGORY_ID', 'Selected category does not exist.');
-          }
-          throw new ApiError(500, 'PRODUCT_UPDATE_FAILED', error.message);
+          mapCatalogStockDbError(error, 'PRODUCT_UPDATE_FAILED');
         }
 
         await writeAuditLog(supabase, {
@@ -891,6 +1009,15 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
       requireAnyPermission(admin, ['manageCategories']);
 
       if (req.method === 'POST') {
+        const inventoryOwner = await fetchCurrentInventoryWriteOwner(supabase);
+        if (inventoryOwner !== 'legacy_storefront') {
+          throw new ApiError(
+            409,
+            'LEGACY_STOCK_WRITE_RETIRED',
+            'Demo catalog seeding is disabled once wholesale inventory cutover is frozen or active.'
+          );
+        }
+
         const seedSettingsAlso = Boolean(body.seedSettingsAlso);
         if (seedSettingsAlso) {
           const { data: existingSettings } = await supabase
@@ -920,7 +1047,7 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
           buildProductDbRow(p, p.id, true, true)
         );
         const { error: prodErr } = await supabase.from('products').upsert(prodRows, { onConflict: 'id' });
-        if (prodErr) throw new ApiError(500, 'DEMO_SEED_FAILED', prodErr.message);
+        if (prodErr) mapCatalogStockDbError(prodErr, 'DEMO_SEED_FAILED');
 
         const promoRows = DEMO_PROMOTIONS.map((pr) => ({
           id: pr.id,

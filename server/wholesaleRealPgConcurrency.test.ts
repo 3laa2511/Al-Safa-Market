@@ -1,15 +1,12 @@
 // ============================================================================
 // Wholesale ERP — Real Multi-Connection PostgreSQL Concurrency & Rollback Suite
 //
-// IMPORTANT:
-//   This suite targets an ACTUAL PostgreSQL server using independent TCP
-//   connections (pg.Client) so row locks (SELECT ... FOR UPDATE), advisory
-//   locks (pg_advisory_xact_lock), MVCC isolation, and transaction rollbacks
-//   are exercised concurrently across separate server backend processes.
-//
-//   When TEST_POSTGRES_URL (or DATABASE_URL) is NOT configured in the runtime
-//   environment, Node's test runner explicitly marks this suite as SKIPPED
-//   (never faked as passing).
+// IMPORTANT (Safe by Construction):
+//   - Only reads TEST_POSTGRES_URL (NEVER falls back to DATABASE_URL).
+//   - Refuses to run against non-_test/_disposable DB names or Supabase/prod hosts.
+//   - Requires explicit ALLOW_DISPOSABLE_TEST_DB_RESET=1 before resetting schema.
+//   - When TEST_POSTGRES_URL is not configured, Node explicitly skips this suite
+//     and never fakes concurrency verification as passing.
 // ============================================================================
 
 import { describe, it, before, after } from 'node:test';
@@ -17,8 +14,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Client } from 'pg';
+import {
+  resolveSafeTestPostgresConfig,
+  verifyConnectedDisposableDatabase,
+  type PgTestConnectionConfig,
+} from './pgTestSafety.js';
 
-const REAL_PG_URL = process.env.TEST_POSTGRES_URL || process.env.DATABASE_URL || '';
+const PG_RESOLUTION = resolveSafeTestPostgresConfig(process.env);
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 const LEGACY_SCHEMA_SQL = fs.readFileSync(path.join(ROOT_DIR, 'supabase/schema.sql'), 'utf8');
@@ -33,20 +35,10 @@ const UID_WAREHOUSE = '66666666-6666-4666-8666-666666666666';
 const UID_ACCOUNTANT = '77777777-7777-4777-8777-777777777777';
 const UID_DRIVER_1 = '88888888-8888-4888-8888-888888888881';
 
-async function bootstrapRealPgSchema(client: Client) {
-  // Guard against accidental execution on any populated/production database
-  const existingCheck = await client.query<{ exists: boolean }>(
-    `SELECT to_regclass('public.invoices') IS NOT NULL AS exists`
-  );
-  if (existingCheck.rows[0]?.exists) {
-    if (process.env.ALLOW_TEST_DB_RESET !== '1') {
-      throw new Error(
-        'Refusing to run real PG concurrency test on non-empty database without ALLOW_TEST_DB_RESET=1. ' +
-          'Always point TEST_POSTGRES_URL to an empty disposable PostgreSQL test database.'
-      );
-    }
-    await client.query(`DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;`);
-  }
+async function bootstrapRealPgSchema(client: Client, config: PgTestConnectionConfig) {
+  await verifyConnectedDisposableDatabase(client, config);
+
+  await client.query(`DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;`);
 
   await client.query(`
     CREATE SCHEMA IF NOT EXISTS auth;
@@ -131,38 +123,150 @@ async function bootstrapRealPgSchema(client: Client) {
     VALUES ('drv-pg-1', '${UID_DRIVER_1}', 'سائق اختبار ١', '01099001122', 'نقل 100')
     ON CONFLICT (id) DO NOTHING;
   `);
+}
 
-  // Transfer single-writer inventory ownership to wholesale_erp
-  await client.query(`SELECT public.cutover_legacy_to_wholesale_inventory_atomic($1::uuid)`, [
-    UID_OWNER,
-  ]);
+async function seedWholesaleProduct(
+  client: Client,
+  id: string,
+  name: string,
+  priceEgp: number,
+  wholesalePricePiasters: number,
+  initialBaseStock: number
+) {
+  await client.query(
+    `INSERT INTO public.products (id, name, category_id, price, wholesale_price_piasters, base_stock_quantity, stock_quantity, track_stock, is_active, is_available)
+     VALUES ($1, $2, 'cat-pg', $3, $4, 0, 0, true, true, false)`,
+    [id, name, priceEgp, wholesalePricePiasters]
+  );
+  if (initialBaseStock > 0) {
+    await client.query(
+      `SELECT public.adjust_stock_atomic($1::uuid, $2, $3, 'Test fixture initial stock', 'opening_stock', false, $4)`,
+      [UID_WAREHOUSE, id, initialBaseStock, `seed-${id}-${Date.now()}`]
+    );
+  }
 }
 
 describe(
-  'Wholesale Real Multi-Connection PostgreSQL Concurrency & Rollback Tests',
-  { skip: !REAL_PG_URL },
+  'Wholesale Real Multi-Connection PostgreSQL Concurrency & Cutover Race Tests',
+  { skip: !PG_RESOLUTION.runnable },
   () => {
     let conn1: Client;
     let conn2: Client;
     let conn3: Client;
 
     before(async () => {
-      conn1 = new Client({ connectionString: REAL_PG_URL });
-      conn2 = new Client({ connectionString: REAL_PG_URL });
-      conn3 = new Client({ connectionString: REAL_PG_URL });
+      if (!PG_RESOLUTION.runnable) return;
+      const url = PG_RESOLUTION.config.url;
+      conn1 = new Client({ connectionString: url });
+      conn2 = new Client({ connectionString: url });
+      conn3 = new Client({ connectionString: url });
       await Promise.all([conn1.connect(), conn2.connect(), conn3.connect()]);
-      await bootstrapRealPgSchema(conn1);
+      await bootstrapRealPgSchema(conn1, PG_RESOLUTION.config);
     });
 
     after(async () => {
       await Promise.allSettled([conn1?.end(), conn2?.end(), conn3?.end()]);
     });
 
-    it('1. Two simultaneous invoices on independent connections compete for limited stock (no negative stock, single deduction)', async () => {
+    it('0A & 0B (Cutover Lock Serialization): prevents post-cutover legacy writes in both lock arrival orders', async () => {
+      // Seed product in legacy_storefront mode BEFORE cutover
       await conn1.query(`
         INSERT INTO public.products (id, name, category_id, price, wholesale_price_piasters, base_stock_quantity, stock_quantity, track_stock, is_active, is_available)
-        VALUES ('prod-pg-stock', 'Stock Race Oil', 'cat-pg', 10.00, 1000, 10, 10, true, true, true);
+        VALUES ('prod-pg-cutover-race', 'Cutover Race Oil', 'cat-pg', 50.00, 5000, 20, 20, true, true, true);
       `);
+
+      // Case A: In-flight legacy submit_order_atomic acquires FOR SHARE first; cutover FOR UPDATE MUST wait until commit
+      await conn1.query('BEGIN');
+      await conn1.query(
+        `SELECT public.submit_order_atomic('ord-pg-inflight', 'SF-PG-1001', 'pg-idem-inflight', 'عميل جاري', '01012345678', 'الحي', 'عنوان طويل 12', '', '', '', $1::jsonb, 150.00, 25.00, 175.00, '[]'::jsonb)`,
+        [JSON.stringify([{ productId: 'prod-pg-cutover-race', quantity: 3 }])]
+      );
+
+      // Launch cutover on conn2 (must block on store_settings FOR UPDATE while conn1 holds FOR SHARE)
+      const cutoverPromise = conn2.query<{ res: any }>(
+        `SELECT public.cutover_legacy_to_wholesale_inventory_atomic($1::uuid) AS res`,
+        [UID_OWNER]
+      );
+
+      // Deterministically observe conn2 waiting on a PostgreSQL Lock in pg_stat_activity
+      let observedBlocked = false;
+      for (let i = 0; i < 20; i += 1) {
+        const stat = await conn3.query<{ wait_event_type: string | null }>(
+          `SELECT wait_event_type FROM pg_stat_activity
+           WHERE pid <> pg_backend_pid()
+             AND query LIKE '%cutover_legacy_to_wholesale_inventory_atomic%'
+             AND state = 'active'`
+        );
+        if (stat.rows.some((r) => r.wait_event_type === 'Lock')) {
+          observedBlocked = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(observedBlocked, true, 'cutover must block on store_settings lock while legacy tx is in-flight');
+
+      // Now commit conn1 -> conn2 unblocks, syncs 20 -> 17 (-3), and switches owner -> 'wholesale_erp'
+      await conn1.query('COMMIT');
+      const cutoverRes = await cutoverPromise;
+      assert.equal(cutoverRes.rows[0].res.inventoryWriteOwner, 'wholesale_erp');
+      assert.equal(cutoverRes.rows[0].res.reconciledProductCount, 1);
+
+      const postCutoverA = await conn3.query<{ stock_quantity: number; base_stock_quantity: string }>(
+        `SELECT stock_quantity, base_stock_quantity::text FROM public.products WHERE id = 'prod-pg-cutover-race'`
+      );
+      assert.equal(postCutoverA.rows[0].stock_quantity, 17);
+      assert.equal(postCutoverA.rows[0].base_stock_quantity, '17');
+
+      // Case B: Reset to legacy_storefront ONLY for the reverse-order race test (cutover acquires FOR UPDATE first)
+      await conn1.query(`UPDATE public.store_settings SET inventory_write_owner = 'legacy_storefront' WHERE id = 'main'`);
+
+      await conn1.query('BEGIN');
+      await conn1.query(
+        `SELECT public.cutover_legacy_to_wholesale_inventory_atomic($1::uuid) AS res`,
+        [UID_OWNER]
+      );
+
+      // New legacy checkout on conn2 arrives while cutover holds FOR UPDATE; it must block and then reject after commit!
+      const lateLegacyOrder = conn2.query(
+        `SELECT public.submit_order_atomic('ord-pg-late', 'SF-PG-1002', 'pg-idem-late', 'عميل متأخر', '01012345678', 'الحي', 'عنوان طويل 12', '', '', '', $1::jsonb, 100.00, 25.00, 125.00, '[]'::jsonb)`,
+        [JSON.stringify([{ productId: 'prod-pg-cutover-race', quantity: 2 }])]
+      );
+
+      let observedLegacyBlocked = false;
+      for (let i = 0; i < 20; i += 1) {
+        const stat = await conn3.query<{ wait_event_type: string | null }>(
+          `SELECT wait_event_type FROM pg_stat_activity
+           WHERE pid <> pg_backend_pid()
+             AND query LIKE '%submit_order_atomic%'
+             AND state = 'active'`
+        );
+        if (stat.rows.some((r) => r.wait_event_type === 'Lock')) {
+          observedLegacyBlocked = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(observedLegacyBlocked, true, 'late legacy submit_order_atomic must block on store_settings lock');
+
+      // Commit cutover on conn1 -> conn2 unblocks, reads wholesale_erp, and rejects!
+      await conn1.query('COMMIT');
+      await assert.rejects(lateLegacyOrder, /LEGACY_ORDERING_RETIRED:wholesale_erp/);
+
+      // Direct legacy admin stock UPDATE is also blocked by database trigger
+      await assert.rejects(
+        conn2.query(`UPDATE public.products SET stock_quantity = 999 WHERE id = 'prod-pg-cutover-race'`),
+        /LEGACY_INVENTORY_WRITE_BLOCKED:wholesale_erp/
+      );
+
+      const postCutoverB = await conn3.query<{ stock_quantity: number; base_stock_quantity: string }>(
+        `SELECT stock_quantity, base_stock_quantity::text FROM public.products WHERE id = 'prod-pg-cutover-race'`
+      );
+      assert.equal(postCutoverB.rows[0].stock_quantity, 17);
+      assert.equal(postCutoverB.rows[0].base_stock_quantity, '17');
+    });
+
+    it('1. Two simultaneous invoices on independent connections compete for limited stock (no negative stock, single deduction)', async () => {
+      await seedWholesaleProduct(conn1, 'prod-pg-stock', 'Stock Race Oil', 10.0, 1000, 10);
       const custRes = await conn1.query<{ res: { customerId: string } }>(
         `SELECT public.create_customer_atomic($1::uuid, 'عميل مخزون متزامن', 'علي', '01010001001', '', '', '', '', 500000, 14, 0, '', 'pg-cust-stock') AS res`,
         [UID_ACCOUNTANT]
@@ -205,10 +309,7 @@ describe(
     });
 
     it('2. Two simultaneous payments on independent connections against one invoice prevent overpayment & double cash entries', async () => {
-      await conn1.query(`
-        INSERT INTO public.products (id, name, category_id, price, wholesale_price_piasters, base_stock_quantity, stock_quantity, track_stock, is_active, is_available)
-        VALUES ('prod-pg-pay', 'Pay Race Item', 'cat-pg', 100.00, 10000, 20, 20, true, true, true);
-      `);
+      await seedWholesaleProduct(conn1, 'prod-pg-pay', 'Pay Race Item', 100.0, 10000, 20);
       const custRes = await conn1.query<{ res: { customerId: string } }>(
         `SELECT public.create_customer_atomic($1::uuid, 'عميل سداد متزامن', 'حسن', '01010001002', '', '', '', '', 500000, 14, 0, '', 'pg-cust-pay') AS res`,
         [UID_ACCOUNTANT]
@@ -253,10 +354,7 @@ describe(
     });
 
     it('3. Concurrent invoices on independent connections enforce customer credit limit without drift', async () => {
-      await conn1.query(`
-        INSERT INTO public.products (id, name, category_id, price, wholesale_price_piasters, base_stock_quantity, stock_quantity, track_stock, is_active, is_available)
-        VALUES ('prod-pg-cred', 'Credit Race Item', 'cat-pg', 10.00, 1000, 100, 100, true, true, true);
-      `);
+      await seedWholesaleProduct(conn1, 'prod-pg-cred', 'Credit Race Item', 10.0, 1000, 100);
       const custRes = await conn1.query<{ res: { customerId: string } }>(
         `SELECT public.create_customer_atomic($1::uuid, 'عميل حد ائتمان', 'مراد', '01010001003', '', '', '', '', 15000, 7, 0, '', 'pg-cust-cred') AS res`,
         [UID_ACCOUNTANT]
@@ -289,10 +387,7 @@ describe(
     });
 
     it('4. Concurrent duplicate idempotency_key requests across separate connections serialize cleanly without duplicates or 23505 errors', async () => {
-      await conn1.query(`
-        INSERT INTO public.products (id, name, category_id, price, wholesale_price_piasters, base_stock_quantity, stock_quantity, track_stock, is_active, is_available)
-        VALUES ('prod-pg-idem', 'Idem Race Item', 'cat-pg', 10.00, 1000, 50, 50, true, true, true);
-      `);
+      await seedWholesaleProduct(conn1, 'prod-pg-idem', 'Idem Race Item', 10.0, 1000, 50);
       const custRes = await conn1.query<{ res: { customerId: string } }>(
         `SELECT public.create_customer_atomic($1::uuid, 'عميل تكرار متزامن', 'سمير', '01010001004', '', '', '', '', 500000, 14, 0, '', 'pg-cust-idem') AS res`,
         [UID_ACCOUNTANT]
@@ -332,7 +427,6 @@ describe(
       );
       assert.equal(cashCount.rows[0].count, '1');
 
-      // Also verify concurrent duplicate payment idempotency
       const [p1, p2] = await Promise.all([
         conn1.query<{ res: { deduplicated: boolean; paymentId: string } }>(
           `SELECT public.record_payment_atomic($1::uuid, $2, 1000, 'cash', $3, '', '', 'pg-idem-concurrent-pay') AS res`,
@@ -348,10 +442,7 @@ describe(
     });
 
     it('5. Concurrent driver cash handover and reconciliation serialize safely with zero duplicate cash register entries', async () => {
-      await conn1.query(`
-        INSERT INTO public.products (id, name, category_id, price, wholesale_price_piasters, base_stock_quantity, stock_quantity, track_stock, is_active, is_available)
-        VALUES ('prod-pg-drv', 'Driver Race Item', 'cat-pg', 80.00, 8000, 20, 20, true, true, true);
-      `);
+      await seedWholesaleProduct(conn1, 'prod-pg-drv', 'Driver Race Item', 80.0, 8000, 20);
       const custRes = await conn1.query<{ res: { customerId: string } }>(
         `SELECT public.create_customer_atomic($1::uuid, 'عميل تسليم سائق', 'طارق', '01010001005', '', '', '', '', 500000, 14, 0, '', 'pg-cust-drv') AS res`,
         [UID_ACCOUNTANT]
@@ -375,7 +466,6 @@ describe(
         [UID_DRIVER_1, deliveryId]
       );
 
-      // Race two concurrent handover submissions for 5000 each against 8000 held cash
       const hovRace = await Promise.allSettled([
         conn1.query<{ res: { handoverId: string } }>(
           `SELECT public.submit_driver_cash_handover_atomic($1::uuid, 'drv-pg-1', 5000, $2, 'Batch 1', 'pg-hov-race-1') AS res`,
@@ -395,7 +485,6 @@ describe(
 
       const handoverId = (hovOk[0] as PromiseFulfilledResult<{ rows: Array<{ res: { handoverId: string } }> }>).value.rows[0].res.handoverId;
 
-      // Race two concurrent reconciliations against the same handoverId
       const reconRace = await Promise.allSettled([
         conn1.query(
           `SELECT public.reconcile_driver_cash_handover_atomic($1::uuid, $2, 5000, '[]'::jsonb, 'Count A', 'pg-recon-race-1') AS res`,
@@ -420,19 +509,15 @@ describe(
     });
 
     it('6. Mid-transaction rollback leaves zero orphaned invoices, movements, cash entries, or balance changes', async () => {
-      await conn1.query(`
-        INSERT INTO public.products (id, name, category_id, price, wholesale_price_piasters, base_stock_quantity, stock_quantity, track_stock, is_active, is_available)
-        VALUES
-          ('prod-pg-rb-ok', 'Rollback OK Item', 'cat-pg', 10.00, 1000, 20, 20, true, true, true),
-          ('prod-pg-rb-low', 'Rollback Low Item', 'cat-pg', 10.00, 1000, 1, 1, true, true, true);
-      `);
+      await seedWholesaleProduct(conn1, 'prod-pg-rb-ok', 'Rollback OK Item', 10.0, 1000, 20);
+      await seedWholesaleProduct(conn1, 'prod-pg-rb-low', 'Rollback Low Item', 10.0, 1000, 1);
+
       const custRes = await conn1.query<{ res: { customerId: string } }>(
         `SELECT public.create_customer_atomic($1::uuid, 'عميل تراجع معاملة', 'نادر', '01010001006', '', '', '', '', 500000, 14, 0, '', 'pg-cust-rb') AS res`,
         [UID_ACCOUNTANT]
       );
       const custId = custRes.rows[0].res.customerId;
 
-      // Part A: Multi-line RPC where line 1 succeeds in-loop and line 2 fails INSUFFICIENT_STOCK
       await assert.rejects(
         conn1.query(
           `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 500, 'cash', '', '', false, '', '', NULL, 'pg-rb-partial-fail') AS res`,
@@ -448,20 +533,17 @@ describe(
         /INSUFFICIENT_STOCK:prod-pg-rb-low/
       );
 
-      // Verify line 1 stock was completely rolled back (still 20)
       const rbOkStock = await conn2.query<{ base_stock_quantity: string }>(
         `SELECT base_stock_quantity::text FROM public.products WHERE id = 'prod-pg-rb-ok'`
       );
       assert.equal(rbOkStock.rows[0].base_stock_quantity, '20');
 
-      // Part B: Explicit transaction failure mid-flight after confirm_invoice_atomic
       await conn1.query('BEGIN');
       try {
         await conn1.query(
           `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 1000, 'cash', '', '', false, '', '', NULL, 'pg-rb-explicit-tx') AS res`,
           [UID_SALES, custId, JSON.stringify([{ productId: 'prod-pg-rb-ok', quantity: 4 }])]
         );
-        // Simulate mid-transaction crash before COMMIT
         await assert.rejects(conn1.query('SELECT 1 / 0'));
       } finally {
         await conn1.query('ROLLBACK');
