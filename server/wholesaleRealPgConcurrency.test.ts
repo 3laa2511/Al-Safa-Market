@@ -611,6 +611,20 @@ describe(
         );
         await expectPgRoleReject(
           roleName,
+          `INSERT INTO public.customers (id, customer_code, shop_name, phone, opening_balance_piasters, cached_balance_piasters, created_by_uid)
+           VALUES ('pg-cust-forged', 'CUST-99998', 'Forged Shop', '01000000002', 0, 50000, 'forged')`,
+          [],
+          /permission denied/
+        );
+        await expectPgRoleReject(
+          roleName,
+          `INSERT INTO public.invoices (id, invoice_number, customer_id, status, delivery_status, subtotal_piasters, total_piasters, paid_piasters, returned_piasters, remaining_piasters, created_by_uid, idempotency_key)
+           VALUES ('pg-inv-forged', 'INV-999998', $1, 'confirmed', 'pending', 1000, 1000, 0, 0, 1000, 'forged', 'idem-pg-inv-forged')`,
+          [secCustId],
+          /permission denied/
+        );
+        await expectPgRoleReject(
+          roleName,
           `UPDATE public.customers SET cached_balance_piasters = 0 WHERE id = $1`,
           [secCustId],
           /permission denied/
@@ -653,12 +667,16 @@ describe(
         );
       }
 
-      // Authorized non-financial update under service_role must remain allowed
+      // Authorized non-financial updates & RPC creations under service_role must remain allowed
       await conn1.query('BEGIN');
       try {
         await conn1.query(`SET LOCAL SESSION AUTHORIZATION service_role`);
         await conn1.query(`UPDATE public.customers SET notes = 'PG concurrency note' WHERE id = $1`, [secCustId]);
         await conn1.query(`UPDATE public.invoices SET notes = 'PG invoice note' WHERE id = $1`, [secInvId]);
+        await conn1.query(
+          `SELECT public.create_customer_atomic($1::uuid, 'عميل RPC PG', 'ماجد', '01010001008', '', '', '', '', 50000, 14, 1000, '', 'pg-sr-cust')`,
+          [UID_ACCOUNTANT]
+        );
         await conn1.query('ROLLBACK');
       } catch (err) {
         await conn1.query('ROLLBACK');

@@ -115,15 +115,18 @@ GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
 
 -- Narrow service_role privileges on financial/ledger-protected tables:
--- service_role retains UPDATE on non-financial profile/delivery fields only,
--- while balance/financial columns must go through audited SECURITY DEFINER RPCs.
-REVOKE UPDATE, DELETE ON TABLE public.customers FROM service_role;
+-- service_role has NO direct INSERT, DELETE, TRUNCATE, or financial UPDATE on
+-- customers or invoices; record creation must go through audited SECURITY DEFINER
+-- RPCs (create_customer_atomic, confirm_invoice_atomic) and financial updates
+-- must go through audited RPCs -> erp_ledger_writer gates.
+-- service_role retains SELECT and UPDATE on non-financial profile/delivery fields only.
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.customers FROM service_role;
 GRANT UPDATE (
   shop_name, owner_name, phone, whatsapp, address, delivery_area, tax_number,
   credit_limit_piasters, payment_terms_days, is_active, notes, updated_at
 ) ON TABLE public.customers TO service_role;
 
-REVOKE UPDATE, DELETE ON TABLE public.invoices FROM service_role;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.invoices FROM service_role;
 GRANT UPDATE (delivery_status, notes, updated_at) ON TABLE public.invoices TO service_role;
 
 -- RLS policies for narrow erp_ledger_writer internal role (NOSUPERUSER, no BYPASSRLS)

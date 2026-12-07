@@ -91,16 +91,52 @@ DROP FUNCTION IF EXISTS public.erp_guard_customer_cached_aggregates();
 DROP FUNCTION IF EXISTS public.erp_forbid_mutation();
 
 DO $$
+DECLARE
+  v_role text;
+  v_member text;
+  v_granted_role text;
 BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'erp_inventory_writer') THEN
-    REVOKE ALL ON TABLE public.products FROM erp_inventory_writer;
-    REVOKE ALL ON SCHEMA public FROM erp_inventory_writer;
-    DROP ROLE erp_inventory_writer;
-  END IF;
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'erp_ledger_writer') THEN
-    REVOKE ALL ON SCHEMA public FROM erp_ledger_writer;
-    DROP ROLE erp_ledger_writer;
-  END IF;
+  FOREACH v_role IN ARRAY ARRAY['erp_inventory_writer', 'erp_ledger_writer']
+  LOOP
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+      -- 1. Revoke this internal writer role from every member dynamically (migration/RPC owner, etc.)
+      FOR v_member IN
+        SELECT DISTINCT m.rolname
+        FROM pg_auth_members am
+        JOIN pg_roles r ON r.oid = am.roleid
+        JOIN pg_roles m ON m.oid = am.member
+        WHERE r.rolname = v_role
+      LOOP
+        EXECUTE format('REVOKE %I FROM %I', v_role, v_member);
+      END LOOP;
+
+      IF current_user <> v_role THEN
+        EXECUTE format('REVOKE %I FROM %I', v_role, current_user);
+      END IF;
+
+      -- 2. Revoke any roles granted TO the writer role
+      FOR v_granted_role IN
+        SELECT DISTINCT r.rolname
+        FROM pg_auth_members am
+        JOIN pg_roles r ON r.oid = am.roleid
+        JOIN pg_roles m ON m.oid = am.member
+        WHERE m.rolname = v_role
+      LOOP
+        EXECUTE format('REVOKE %I FROM %I', v_granted_role, v_role);
+      END LOOP;
+
+      -- 3. Revoke any remaining object/schema privileges held by the role
+      IF to_regclass('public.products') IS NOT NULL THEN
+        EXECUTE format('REVOKE ALL ON TABLE public.products FROM %I', v_role);
+      END IF;
+      EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON SCHEMA public FROM %I', v_role);
+
+      EXECUTE format('DROP ROLE %I', v_role);
+    END IF;
+  END LOOP;
 END $$;
 
 -- 5. Drop Sequences

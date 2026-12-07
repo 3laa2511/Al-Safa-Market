@@ -825,6 +825,25 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     await expectRoleRejection(
       'service_role',
       true,
+      () => db.query(
+        `INSERT INTO public.customers (id, customer_code, shop_name, phone, opening_balance_piasters, cached_balance_piasters, created_by_uid)
+         VALUES ('cust-forged', 'CUST-99999', 'Forged Shop', '01000000001', 0, 50000, 'forged')`
+      ),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.query(
+        `INSERT INTO public.invoices (id, invoice_number, customer_id, status, delivery_status, subtotal_piasters, total_piasters, paid_piasters, returned_piasters, remaining_piasters, created_by_uid, idempotency_key)
+         VALUES ('inv-forged', 'INV-999999', $1, 'confirmed', 'pending', 1000, 1000, 0, 0, 1000, 'forged', 'idem-inv-forged')`,
+        [custId]
+      ),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
       () => db.query(`UPDATE public.customers SET cached_balance_piasters = 0 WHERE id = $1`, [custId]),
       /permission denied/
     );
@@ -844,6 +863,12 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       'service_role',
       true,
       () => db.query(`UPDATE public.invoices SET status = 'paid' WHERE id = $1`, [invId]),
+      /permission denied/
+    );
+    await expectRoleRejection(
+      'service_role',
+      true,
+      () => db.query(`DELETE FROM public.customers WHERE id = $1`, [custId]),
       /permission denied/
     );
     await expectRoleRejection(
@@ -909,7 +934,7 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       /INVOICE_DELETE_FORBIDDEN/
     );
 
-    // 6c. Authorized service_role non-financial column updates & authorized stock/ledger RPCs work cleanly
+    // 6c. Authorized service_role non-financial column updates & authorized customer/invoice/stock/ledger RPCs work cleanly
     await db.exec('BEGIN');
     try {
       await db.exec('SET LOCAL SESSION AUTHORIZATION service_role');
@@ -924,12 +949,37 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     await db.query(`UPDATE public.products SET is_active = false WHERE id = 'prod-oil'`);
     await db.exec('BEGIN');
     try {
-      await db.exec('SET LOCAL ROLE service_role');
+      await db.exec('SET LOCAL SESSION AUTHORIZATION service_role');
       const authAdj = await db.query<{ res: { newBaseQty: number } }>(
         `SELECT public.adjust_stock_atomic($1::uuid, 'prod-oil', 2, 'Authorized inactive adjustment', 'manual_adjustment', false, 'idem-auth-inactive-adj') AS res`,
         [UID_WAREHOUSE]
       );
       assert.equal(authAdj.rows[0].res.newBaseQty, 10);
+
+      // Authorized customer & invoice creation RPCs work under service_role despite INSERT revoke
+      const rpcCustRes = await db.query<{ res: { customerId: string; openingBalancePiasters: number } }>(
+        `SELECT public.create_customer_atomic($1::uuid, 'متجر RPC المعتمد', 'ياسر', '01055443322', '', 'شارع التحرير', 'المعادي', '', 50000, 14, 2500, 'Created via RPC as service_role', 'idem-sr-rpc-cust') AS res`,
+        [UID_ACCOUNTANT]
+      );
+      const srCustId = rpcCustRes.rows[0].res.customerId;
+      assert.equal(rpcCustRes.rows[0].res.openingBalancePiasters, 2500);
+
+      const rpcInvRes = await db.query<{ res: { invoiceId: string; totalPiasters: number; paidPiasters: number; remainingPiasters: number } }>(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 1000, 'cash', '', '', false, '', 'Invoice via RPC as service_role', NULL, 'idem-sr-rpc-inv') AS res`,
+        [UID_SALES, srCustId, JSON.stringify([{ productId: 'prod-sugar', quantity: 3 }])]
+      );
+      assert.equal(rpcInvRes.rows[0].res.totalPiasters, 3000);
+      assert.equal(rpcInvRes.rows[0].res.paidPiasters, 1000);
+      assert.equal(rpcInvRes.rows[0].res.remainingPiasters, 2000);
+
+      const srBalView = await db.query<{ authoritative_balance_piasters: string; cached_balance_piasters: string; drift_piasters: string }>(
+        `SELECT authoritative_balance_piasters::text, cached_balance_piasters::text, drift_piasters::text
+         FROM public.customer_balances_view WHERE customer_id = $1`,
+        [srCustId]
+      );
+      assert.equal(srBalView.rows[0].authoritative_balance_piasters, '4500');
+      assert.equal(srBalView.rows[0].cached_balance_piasters, '4500');
+      assert.equal(srBalView.rows[0].drift_piasters, '0');
 
       const authFinAdj = await db.query<{ res: { newCustomerBalancePiasters: number } }>(
         `SELECT public.record_financial_adjustment_atomic($1::uuid, $2, 'debit', 500, 'Authorized service_role adjustment', 'idem-auth-fin-adj') AS res`,
@@ -1044,6 +1094,44 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       anon_inv: false,
       anon_led: false,
     });
+
+    // Verify table privilege matrix: zero INSERT/DELETE for service_role & internal writer roles on customers/invoices
+    const privAudit = await db.query<{
+      sr_cust_ins: boolean;
+      sr_inv_ins: boolean;
+      sr_cust_del: boolean;
+      sr_inv_del: boolean;
+      lw_cust_ins: boolean;
+      lw_inv_ins: boolean;
+      iw_cust_ins: boolean;
+      iw_inv_ins: boolean;
+      sr_cust_sel: boolean;
+      sr_inv_sel: boolean;
+    }>(
+      `SELECT
+         has_table_privilege('service_role', 'public.customers', 'INSERT') AS sr_cust_ins,
+         has_table_privilege('service_role', 'public.invoices', 'INSERT') AS sr_inv_ins,
+         has_table_privilege('service_role', 'public.customers', 'DELETE') AS sr_cust_del,
+         has_table_privilege('service_role', 'public.invoices', 'DELETE') AS sr_inv_del,
+         has_table_privilege('erp_ledger_writer', 'public.customers', 'INSERT') AS lw_cust_ins,
+         has_table_privilege('erp_ledger_writer', 'public.invoices', 'INSERT') AS lw_inv_ins,
+         has_table_privilege('erp_inventory_writer', 'public.customers', 'INSERT') AS iw_cust_ins,
+         has_table_privilege('erp_inventory_writer', 'public.invoices', 'INSERT') AS iw_inv_ins,
+         has_table_privilege('service_role', 'public.customers', 'SELECT') AS sr_cust_sel,
+         has_table_privilege('service_role', 'public.invoices', 'SELECT') AS sr_inv_sel`
+    );
+    assert.deepEqual(privAudit.rows[0], {
+      sr_cust_ins: false,
+      sr_inv_ins: false,
+      sr_cust_del: false,
+      sr_inv_del: false,
+      lw_cust_ins: false,
+      lw_inv_ins: false,
+      iw_cust_ins: false,
+      iw_inv_ins: false,
+      sr_cust_sel: true,
+      sr_inv_sel: true,
+    });
   });
 
   it('Deliverable 7: handles concurrent invoice stock races, credit-limit races, and overpayment races safely without ledger drift', async () => {
@@ -1134,7 +1222,7 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     assert.equal(reconCheck.rows[0].res.authoritativeBalancePiasters, 10000); // 4000 + 4000 + 7000 - 5000
   });
 
-  it('Deliverable 5: rollback script aborts when live financial rows exist and cleanly undoes empty additive tables while preserving legacy data', async () => {
+  it('Deliverable 5: rollback script aborts when live financial rows exist and cleanly removes all wholesale tables, functions, roles, memberships & sequences while preserving legacy data', async () => {
     // 1. Live wholesale DB must REFUSE rollback
     await assert.rejects(db.exec(ROLLBACK_999), /ROLLBACK_ABORTED_LIVE_FINANCIAL_DATA_EXISTS/);
 
@@ -1147,17 +1235,102 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       await cleanDb.exec(MIGRATION_002);
       await cleanDb.exec(MIGRATION_003);
       await cleanDb.exec(MIGRATION_004);
+
+      // Before rollback: verify both internal writer roles and their owner memberships exist
+      const preRoles = await cleanDb.query<{ count: string }>(
+        `SELECT count(*)::text FROM pg_roles WHERE rolname IN ('erp_inventory_writer', 'erp_ledger_writer')`
+      );
+      assert.equal(preRoles.rows[0].count, '2');
+
+      const preMemberships = await cleanDb.query<{ count: string }>(
+        `SELECT count(*)::text
+         FROM pg_auth_members am
+         JOIN pg_roles r ON r.oid = am.roleid
+         WHERE r.rolname IN ('erp_inventory_writer', 'erp_ledger_writer')`
+      );
+      assert.equal(Number(preMemberships.rows[0].count) >= 2, true);
+
       await cleanDb.exec(ROLLBACK_999);
 
+      // Legacy orders, products, and store_settings remain completely intact
       const legacyOrd = await cleanDb.query<{ count: string }>(
         `SELECT count(*)::text FROM public.orders WHERE id = 'ord-legacy-1'`
       );
       assert.equal(legacyOrd.rows[0].count, '1');
 
-      const invExists = await cleanDb.query<{ exists: boolean }>(
-        `SELECT to_regclass('public.invoices') IS NOT NULL AS exists`
+      const legacyProd = await cleanDb.query<{ count: string; sugar_stock: number; tea_stock: number }>(
+        `SELECT count(*)::text,
+                MAX(CASE WHEN id = 'prod-sugar' THEN stock_quantity END) AS sugar_stock,
+                MAX(CASE WHEN id = 'prod-tea' THEN stock_quantity END) AS tea_stock
+         FROM public.products WHERE id IN ('prod-sugar', 'prod-tea')`
       );
-      assert.equal(invExists.rows[0].exists, false);
+      assert.equal(legacyProd.rows[0].count, '2');
+      assert.equal(legacyProd.rows[0].sugar_stock, 50);
+      assert.equal(legacyProd.rows[0].tea_stock, 0);
+
+      const legacySettings = await cleanDb.query<{ inventory_write_owner: string }>(
+        `SELECT inventory_write_owner FROM public.store_settings WHERE id = 'main'`
+      );
+      assert.equal(legacySettings.rows[0].inventory_write_owner, 'legacy_storefront');
+
+      // All wholesale tables, views, functions, sequences, roles, and memberships are cleanly removed
+      const leftoverRelations = await cleanDb.query<{ count: string }>(
+        `SELECT count(*)::text
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public'
+           AND c.relname IN (
+             'customers', 'customer_prices', 'customer_ledger_transactions',
+             'sales_orders', 'sales_order_items', 'invoices', 'invoice_items',
+             'payments', 'drivers', 'deliveries', 'delivery_items', 'driver_cash_handovers',
+             'returns', 'return_items', 'expenses', 'cash_register_entries', 'cash_register_closings',
+             'product_units', 'stock_purchases', 'stock_purchase_items', 'stock_movements',
+             'erp_idempotency_keys', 'customer_balances_view', 'driver_cash_summary_view',
+             'purchase_number_seq', 'return_number_seq', 'handover_number_seq', 'delivery_number_seq',
+             'payment_number_seq', 'invoice_number_seq', 'sales_order_number_seq', 'customer_code_seq'
+           )`
+      );
+      assert.equal(leftoverRelations.rows[0].count, '0');
+
+      const leftoverFunctions = await cleanDb.query<{ count: string }>(
+        `SELECT count(*)::text
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public'
+           AND p.proname IN (
+             'create_customer_atomic', 'confirm_invoice_atomic', 'reconcile_customer_balance',
+             'erp_apply_product_stock_update', 'erp_apply_customer_ledger_update', 'erp_apply_invoice_financial_update',
+             'guard_legacy_product_stock_writes', 'erp_guard_invoice_mutation',
+             'erp_guard_customer_cached_aggregates', 'erp_forbid_mutation',
+             'current_active_erp_role', 'assert_inventory_owned_by_wholesale', 'assert_erp_actor_permission'
+           )`
+      );
+      assert.equal(leftoverFunctions.rows[0].count, '0');
+
+      const postRoles = await cleanDb.query<{ count: string }>(
+        `SELECT count(*)::text FROM pg_roles WHERE rolname IN ('erp_inventory_writer', 'erp_ledger_writer')`
+      );
+      assert.equal(postRoles.rows[0].count, '0');
+
+      const postMemberships = await cleanDb.query<{ count: string }>(
+        `SELECT count(*)::text
+         FROM pg_auth_members am
+         JOIN pg_roles r ON r.oid = am.roleid
+         JOIN pg_roles m ON m.oid = am.member
+         WHERE r.rolname IN ('erp_inventory_writer', 'erp_ledger_writer')
+            OR m.rolname IN ('erp_inventory_writer', 'erp_ledger_writer')`
+      );
+      assert.equal(postMemberships.rows[0].count, '0');
+
+      // Re-applying 001..004 after clean rollback must succeed cleanly with zero leftover conflicts
+      await cleanDb.exec(MIGRATION_001);
+      await cleanDb.exec(MIGRATION_002);
+      await cleanDb.exec(MIGRATION_003);
+      await cleanDb.exec(MIGRATION_004);
+      const reappliedRoles = await cleanDb.query<{ count: string }>(
+        `SELECT count(*)::text FROM pg_roles WHERE rolname IN ('erp_inventory_writer', 'erp_ledger_writer')`
+      );
+      assert.equal(reappliedRoles.rows[0].count, '2');
     } finally {
       await cleanDb.close();
     }
