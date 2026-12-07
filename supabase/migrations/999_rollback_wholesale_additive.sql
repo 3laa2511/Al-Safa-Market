@@ -30,6 +30,7 @@ BEGIN
 END $$;
 
 -- 1. Drop Wholesale RPCs
+DROP FUNCTION IF EXISTS public.write_audit_log_atomic(text, text, text, text, text, text, text, jsonb);
 DROP FUNCTION IF EXISTS public.close_cash_register_atomic(uuid, date, bigint, text);
 DROP FUNCTION IF EXISTS public.record_expense_atomic(uuid, text, text, bigint, text, date, text);
 DROP FUNCTION IF EXISTS public.record_financial_adjustment_atomic(uuid, text, text, bigint, text, text);
@@ -56,7 +57,17 @@ DROP FUNCTION IF EXISTS public.assert_erp_actor_permission(uuid, text[]);
 DROP VIEW IF EXISTS public.driver_cash_summary_view;
 DROP VIEW IF EXISTS public.customer_balances_view;
 
--- 3. Drop New Wholesale Tables (cascades their RLS policies safely)
+-- 3. Drop Triggers Added to Legacy Tables
+DROP TRIGGER IF EXISTS trg_audit_logs_no_truncate ON public.audit_logs;
+DROP TRIGGER IF EXISTS trg_audit_logs_immutable ON public.audit_logs;
+DO $$
+BEGIN
+  IF to_regclass('public.audit_logs') IS NOT NULL THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.audit_logs TO service_role;
+  END IF;
+END $$;
+
+-- 4. Drop New Wholesale Tables (cascades their RLS policies & table triggers safely)
 DROP TABLE IF EXISTS public.cash_register_closings;
 DROP TABLE IF EXISTS public.cash_register_entries;
 DROP TABLE IF EXISTS public.expenses;
@@ -80,7 +91,7 @@ DROP TABLE IF EXISTS public.stock_purchases;
 DROP TABLE IF EXISTS public.product_units;
 DROP TABLE IF EXISTS public.erp_idempotency_keys;
 
--- 4. Drop RLS Role Helper, Trigger Functions, & Internal Writer Roles
+-- 5. Drop RLS Role Helper, Trigger Functions, & Internal Writer Roles
 DROP POLICY IF EXISTS erp_writer_select_products ON public.products;
 DROP POLICY IF EXISTS erp_writer_update_products ON public.products;
 DROP TRIGGER IF EXISTS trg_guard_products_inventory_owner ON public.products;
@@ -88,6 +99,7 @@ DROP FUNCTION IF EXISTS public.guard_legacy_product_stock_writes();
 DROP FUNCTION IF EXISTS public.current_active_erp_role();
 DROP FUNCTION IF EXISTS public.erp_guard_invoice_mutation();
 DROP FUNCTION IF EXISTS public.erp_guard_customer_cached_aggregates();
+DROP FUNCTION IF EXISTS public.erp_forbid_truncate();
 DROP FUNCTION IF EXISTS public.erp_forbid_mutation();
 
 DO $$

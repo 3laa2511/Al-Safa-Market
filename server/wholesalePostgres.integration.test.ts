@@ -24,6 +24,10 @@ const MIGRATION_004 = fs.readFileSync(
   path.join(ROOT_DIR, 'supabase/migrations/004_phase2_review_corrections.sql'),
   'utf8'
 );
+const MIGRATION_005 = fs.readFileSync(
+  path.join(ROOT_DIR, 'supabase/migrations/005_phase2_financial_security_remediation.sql'),
+  'utf8'
+);
 const ROLLBACK_999 = fs.readFileSync(
   path.join(ROOT_DIR, 'supabase/migrations/999_rollback_wholesale_additive.sql'),
   'utf8'
@@ -146,6 +150,7 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     await db.exec(MIGRATION_002);
     await db.exec(MIGRATION_003);
     await db.exec(MIGRATION_004);
+    await db.exec(MIGRATION_005);
 
     // Seed wholesale ERP staff & drivers
     await db.exec(`
@@ -248,8 +253,9 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     );
     assert.equal(nonEligible.rows[0].count, '0');
 
-    // 2. Rerun MIGRATION_004 idempotently -> still exact same 2 opening_stock rows & preserved stock balances
+    // 2. Rerun MIGRATION_004 + MIGRATION_005 idempotently -> still exact same 2 opening_stock rows & preserved stock balances
     await db.exec(MIGRATION_004);
+    await db.exec(MIGRATION_005);
     const afterRerunCount = await db.query<{ count: string }>(
       `SELECT count(*)::text FROM public.stock_movements WHERE movement_type = 'opening_stock'`
     );
@@ -1107,6 +1113,14 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       iw_inv_ins: boolean;
       sr_cust_sel: boolean;
       sr_inv_sel: boolean;
+      sr_inv_upd_del_status: boolean;
+      sr_inv_upd_notes: boolean;
+      sr_aud_ins: boolean;
+      sr_led_ins: boolean;
+      sr_pay_ins: boolean;
+      sr_ret_ins: boolean;
+      sr_stk_ins: boolean;
+      sr_cash_ins: boolean;
     }>(
       `SELECT
          has_table_privilege('service_role', 'public.customers', 'INSERT') AS sr_cust_ins,
@@ -1118,7 +1132,15 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
          has_table_privilege('erp_inventory_writer', 'public.customers', 'INSERT') AS iw_cust_ins,
          has_table_privilege('erp_inventory_writer', 'public.invoices', 'INSERT') AS iw_inv_ins,
          has_table_privilege('service_role', 'public.customers', 'SELECT') AS sr_cust_sel,
-         has_table_privilege('service_role', 'public.invoices', 'SELECT') AS sr_inv_sel`
+         has_table_privilege('service_role', 'public.invoices', 'SELECT') AS sr_inv_sel,
+         has_column_privilege('service_role', 'public.invoices', 'delivery_status', 'UPDATE') AS sr_inv_upd_del_status,
+         has_column_privilege('service_role', 'public.invoices', 'notes', 'UPDATE') AS sr_inv_upd_notes,
+         has_table_privilege('service_role', 'public.audit_logs', 'INSERT') AS sr_aud_ins,
+         has_table_privilege('service_role', 'public.customer_ledger_transactions', 'INSERT') AS sr_led_ins,
+         has_table_privilege('service_role', 'public.payments', 'INSERT') AS sr_pay_ins,
+         has_table_privilege('service_role', 'public.returns', 'INSERT') AS sr_ret_ins,
+         has_table_privilege('service_role', 'public.stock_movements', 'INSERT') AS sr_stk_ins,
+         has_table_privilege('service_role', 'public.cash_register_entries', 'INSERT') AS sr_cash_ins`
     );
     assert.deepEqual(privAudit.rows[0], {
       sr_cust_ins: false,
@@ -1131,6 +1153,14 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       iw_inv_ins: false,
       sr_cust_sel: true,
       sr_inv_sel: true,
+      sr_inv_upd_del_status: false,
+      sr_inv_upd_notes: true,
+      sr_aud_ins: false,
+      sr_led_ins: false,
+      sr_pay_ins: false,
+      sr_ret_ins: false,
+      sr_stk_ins: false,
+      sr_cash_ins: false,
     });
   });
 
@@ -1235,6 +1265,7 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       await cleanDb.exec(MIGRATION_002);
       await cleanDb.exec(MIGRATION_003);
       await cleanDb.exec(MIGRATION_004);
+      await cleanDb.exec(MIGRATION_005);
 
       // Before rollback: verify both internal writer roles and their owner memberships exist
       const preRoles = await cleanDb.query<{ count: string }>(
@@ -1252,11 +1283,16 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
 
       await cleanDb.exec(ROLLBACK_999);
 
-      // Legacy orders, products, and store_settings remain completely intact
+      // Legacy orders, products, audit_logs, and store_settings remain completely intact
       const legacyOrd = await cleanDb.query<{ count: string }>(
         `SELECT count(*)::text FROM public.orders WHERE id = 'ord-legacy-1'`
       );
       assert.equal(legacyOrd.rows[0].count, '1');
+
+      const legacyAud = await cleanDb.query<{ count: string }>(
+        `SELECT count(*)::text FROM public.audit_logs WHERE id = 'aud-legacy-1'`
+      );
+      assert.equal(legacyAud.rows[0].count, '1');
 
       const legacyProd = await cleanDb.query<{ count: string; sugar_stock: number; tea_stock: number }>(
         `SELECT count(*)::text,
@@ -1301,11 +1337,23 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
              'create_customer_atomic', 'confirm_invoice_atomic', 'reconcile_customer_balance',
              'erp_apply_product_stock_update', 'erp_apply_customer_ledger_update', 'erp_apply_invoice_financial_update',
              'guard_legacy_product_stock_writes', 'erp_guard_invoice_mutation',
-             'erp_guard_customer_cached_aggregates', 'erp_forbid_mutation',
-             'current_active_erp_role', 'assert_inventory_owned_by_wholesale', 'assert_erp_actor_permission'
+             'erp_guard_customer_cached_aggregates', 'erp_forbid_mutation', 'erp_forbid_truncate',
+             'write_audit_log_atomic', 'current_active_erp_role', 'assert_inventory_owned_by_wholesale',
+             'assert_erp_actor_permission'
            )`
       );
       assert.equal(leftoverFunctions.rows[0].count, '0');
+
+      const leftoverAuditTriggers = await cleanDb.query<{ count: string }>(
+        `SELECT count(*)::text
+         FROM pg_trigger t
+         JOIN pg_class c ON c.oid = t.tgrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public'
+           AND c.relname = 'audit_logs'
+           AND t.tgname IN ('trg_audit_logs_immutable', 'trg_audit_logs_no_truncate')`
+      );
+      assert.equal(leftoverAuditTriggers.rows[0].count, '0');
 
       const postRoles = await cleanDb.query<{ count: string }>(
         `SELECT count(*)::text FROM pg_roles WHERE rolname IN ('erp_inventory_writer', 'erp_ledger_writer')`
@@ -1322,11 +1370,12 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       );
       assert.equal(postMemberships.rows[0].count, '0');
 
-      // Re-applying 001..004 after clean rollback must succeed cleanly with zero leftover conflicts
+      // Re-applying 001..005 after clean rollback must succeed cleanly with zero leftover conflicts
       await cleanDb.exec(MIGRATION_001);
       await cleanDb.exec(MIGRATION_002);
       await cleanDb.exec(MIGRATION_003);
       await cleanDb.exec(MIGRATION_004);
+      await cleanDb.exec(MIGRATION_005);
       const reappliedRoles = await cleanDb.query<{ count: string }>(
         `SELECT count(*)::text FROM pg_roles WHERE rolname IN ('erp_inventory_writer', 'erp_ledger_writer')`
       );

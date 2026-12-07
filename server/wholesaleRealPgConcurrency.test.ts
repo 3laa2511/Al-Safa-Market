@@ -28,6 +28,7 @@ const MIGRATION_001 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/0
 const MIGRATION_002 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/002_wholesale_rpcs.sql'), 'utf8');
 const MIGRATION_003 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/003_wholesale_rls_and_grants.sql'), 'utf8');
 const MIGRATION_004 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/004_phase2_review_corrections.sql'), 'utf8');
+const MIGRATION_005 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/005_phase2_financial_security_remediation.sql'), 'utf8');
 
 const UID_OWNER = '11111111-1111-4111-8111-111111111111';
 const UID_SALES = '55555555-5555-4555-8555-555555555555';
@@ -113,6 +114,7 @@ async function bootstrapRealPgSchema(client: Client, config: PgTestConnectionCon
   await client.query(MIGRATION_002);
   await client.query(MIGRATION_003);
   await client.query(MIGRATION_004);
+  await client.query(MIGRATION_005);
 
   await client.query(`
     INSERT INTO public.admin_users (uid, email, display_name, role, status) VALUES
@@ -685,6 +687,474 @@ describe(
         await conn1.query('ROLLBACK');
         throw err;
       }
+    });
+
+    it('8. Finding #1 Remediation: process_return_atomic enforces cash-refund cap, invoice remaining balance, status integrity, and concurrent cash-refund races', async () => {
+      await seedWholesaleProduct(conn1, 'prod-pg-ret', 'Return Test Tea', 50.0, 5000, 100);
+      await seedWholesaleProduct(conn1, 'prod-pg-ret2', 'Return Test Oil', 10.0, 1000, 100);
+
+      const custRes = await conn1.query<{ res: { customerId: string } }>(
+        `SELECT public.create_customer_atomic($1::uuid, 'عميل مرتجعات مالي', 'طارق', '01010009001', '', '', '', '', 500000, 14, 0, '', 'pg-cust-ret') AS res`,
+        [UID_ACCOUNTANT]
+      );
+      const custId = custRes.rows[0].res.customerId;
+
+      const getCashNet = async () => {
+        const res = await conn3.query<{ net: string }>(
+          `SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount_piasters ELSE -amount_piasters END), 0)::text AS net
+           FROM public.cash_register_entries`
+        );
+        return Number(res.rows[0].net);
+      };
+
+      // Case 1: Fully unpaid invoice (10,000 total, 0 paid) -> cash_refund MUST BE REJECTED
+      const invUnpaidRes = await conn1.query<{ res: { invoiceId: string } }>(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 0, 'cash', '', '', false, '', '', NULL, 'pg-ret-inv-unpaid') AS res`,
+        [UID_SALES, custId, JSON.stringify([{ productId: 'prod-pg-ret', quantity: 2 }])]
+      );
+      const invUnpaidId = invUnpaidRes.rows[0].res.invoiceId;
+      const invUnpaidItems = await conn1.query<{ id: string }>(
+        `SELECT id FROM public.invoice_items WHERE invoice_id = $1`,
+        [invUnpaidId]
+      );
+      const unpaidItemId = invUnpaidItems.rows[0].id;
+      const cashBeforeUnpaid = await getCashNet();
+
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'cash_refund', 'Attempt cash refund on unpaid invoice', 'pg-ret-fail-unpaid') AS res`,
+          [UID_ACCOUNTANT, invUnpaidId, JSON.stringify([{ invoiceItemId: unpaidItemId, quantity: 1, isDamaged: false }])]
+        ),
+        /CASH_REFUND_EXCEEDS_PAID_AMOUNT/
+      );
+      assert.equal(await getCashNet(), cashBeforeUnpaid);
+
+      const unpaidAfterReject = await conn3.query<{ status: string; remaining_piasters: string; returned_piasters: string }>(
+        `SELECT status, remaining_piasters::text, returned_piasters::text FROM public.invoices WHERE id = $1`,
+        [invUnpaidId]
+      );
+      assert.deepEqual(unpaidAfterReject.rows[0], { status: 'confirmed', remaining_piasters: '10000', returned_piasters: '0' });
+
+      const unpaidReturnsCount = await conn3.query<{ count: string }>(
+        `SELECT count(*)::text FROM public.returns WHERE invoice_id = $1`,
+        [invUnpaidId]
+      );
+      assert.equal(unpaidReturnsCount.rows[0].count, '0');
+
+      // Case 5: Same unpaid invoice -> credit_to_account (partial then full) MUST SUCCEED
+      const creditPart = await conn1.query<{ res: any }>(
+        `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'credit_to_account', 'Partial credit return', 'pg-ret-cred-1') AS res`,
+        [UID_ACCOUNTANT, invUnpaidId, JSON.stringify([{ invoiceItemId: unpaidItemId, quantity: 1, isDamaged: false }])]
+      );
+      assert.equal(creditPart.rows[0].res.invoiceStatus, 'partially_returned');
+      assert.equal(creditPart.rows[0].res.invoiceRemainingPiasters, 5000);
+
+      const creditFull = await conn1.query<{ res: any }>(
+        `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'credit_to_account', 'Remaining credit return', 'pg-ret-cred-2') AS res`,
+        [UID_ACCOUNTANT, invUnpaidId, JSON.stringify([{ invoiceItemId: unpaidItemId, quantity: 1, isDamaged: false }])]
+      );
+      assert.equal(creditFull.rows[0].res.invoiceStatus, 'returned');
+      assert.equal(creditFull.rows[0].res.invoiceRemainingPiasters, 0);
+      assert.equal(await getCashNet(), cashBeforeUnpaid);
+
+      // Case 2 & 3 & 6 & 8: Partially paid invoice (10,000 total, 4,000 upfront paid, 6,000 remaining)
+      // Items: 1x prod-pg-ret (5,000) + 5x prod-pg-ret2 (5,000 = 5 * 1,000)
+      const invPartRes = await conn1.query<{ res: { invoiceId: string } }>(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 4000, 'cash', '', '', false, '', '', NULL, 'pg-ret-inv-part') AS res`,
+        [
+          UID_SALES,
+          custId,
+          JSON.stringify([
+            { productId: 'prod-pg-ret', quantity: 1 },
+            { productId: 'prod-pg-ret2', quantity: 5 },
+          ]),
+        ]
+      );
+      const invPartId = invPartRes.rows[0].res.invoiceId;
+      const invPartItems = await conn1.query<{ id: string; product_id: string }>(
+        `SELECT id, product_id FROM public.invoice_items WHERE invoice_id = $1`,
+        [invPartId]
+      );
+      const partTeaItemId = invPartItems.rows.find((r) => r.product_id === 'prod-pg-ret')!.id;
+      const partOilItemId = invPartItems.rows.find((r) => r.product_id === 'prod-pg-ret2')!.id;
+
+      // 2a: Try cash_refund of 5,000 (exceeds 4,000 paid) -> REJECTED
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'cash_refund', 'Exceeds paid', 'pg-ret-fail-over-paid') AS res`,
+          [UID_ACCOUNTANT, invPartId, JSON.stringify([{ invoiceItemId: partTeaItemId, quantity: 1, isDamaged: false }])]
+        ),
+        /CASH_REFUND_EXCEEDS_PAID_AMOUNT/
+      );
+
+      // 8a: Try damaged goods cash_refund of 5,000 (exceeds 4,000 paid) -> REJECTED
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'cash_refund', 'Damaged exceeds paid', 'pg-ret-fail-dmg-over') AS res`,
+          [UID_ACCOUNTANT, invPartId, JSON.stringify([{ invoiceItemId: partTeaItemId, quantity: 1, isDamaged: true }])]
+        ),
+        /CASH_REFUND_EXCEEDS_PAID_AMOUNT/
+      );
+
+      // 3 + 8b: Valid damaged cash_refund <= paid (3,000 <= 4,000): 3x prod-pg-ret2 damaged
+      const stockOilBefore = Number(
+        (await conn3.query<{ base_stock_quantity: string }>(`SELECT base_stock_quantity::text FROM public.products WHERE id = 'prod-pg-ret2'`)).rows[0].base_stock_quantity
+      );
+      const cashBeforePartRet = await getCashNet();
+
+      const validPartCash = await conn1.query<{ res: any }>(
+        `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'cash_refund', '3 torn oil units', 'pg-ret-part-cash-ok') AS res`,
+        [UID_ACCOUNTANT, invPartId, JSON.stringify([{ invoiceItemId: partOilItemId, quantity: 3, isDamaged: true }])]
+      );
+      assert.equal(validPartCash.rows[0].res.totalReturnPiasters, 3000);
+      assert.equal(validPartCash.rows[0].res.invoiceStatus, 'partially_returned');
+      // Critical financial invariant: remaining_piasters MUST STILL BE 6,000 (not 3,000!) because cash was refunded!
+      assert.equal(validPartCash.rows[0].res.invoiceRemainingPiasters, 6000);
+      assert.equal(validPartCash.rows[0].res.newCustomerBalancePiasters, 6000);
+      assert.equal(await getCashNet(), cashBeforePartRet - 3000);
+
+      // Damaged return MUST NOT restore sellable stock
+      const stockOilAfter = Number(
+        (await conn3.query<{ base_stock_quantity: string }>(`SELECT base_stock_quantity::text FROM public.products WHERE id = 'prod-pg-ret2'`)).rows[0].base_stock_quantity
+      );
+      assert.equal(stockOilAfter, stockOilBefore);
+
+      // 6: Sequential cash_refund of remaining 2x prod-pg-ret2 (2,000 > eligible 4,000 - 3,000 = 1,000) -> REJECTED!
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'cash_refund', 'Second cash refund exceeds remaining eligible paid', 'pg-ret-seq-fail') AS res`,
+          [UID_ACCOUNTANT, invPartId, JSON.stringify([{ invoiceItemId: partOilItemId, quantity: 2, isDamaged: false }])]
+        ),
+        /CASH_REFUND_EXCEEDS_PAID_AMOUNT/
+      );
+
+      // Collect the remaining 6,000 via record_payment_atomic (proves collectible debt wasn't erased!)
+      await conn1.query(
+        `SELECT public.record_payment_atomic($1::uuid, $2, 6000, 'cash', $3, '', 'Settle remaining after valid cash refund', 'pg-pay-after-cash-ret') AS res`,
+        [UID_ACCOUNTANT, custId, invPartId]
+      );
+      const invPartAfterPay = await conn3.query<{ paid_piasters: string; remaining_piasters: string; returned_piasters: string }>(
+        `SELECT paid_piasters::text, remaining_piasters::text, returned_piasters::text FROM public.invoices WHERE id = $1`,
+        [invPartId]
+      );
+      assert.deepEqual(invPartAfterPay.rows[0], { paid_piasters: '10000', remaining_piasters: '0', returned_piasters: '3000' });
+
+      // Case 4 & 7: Fully paid invoice (10,000 total, 10,000 paid) + mixed delivery_fee + partial/full cash_refund
+      const invPaidRes = await conn1.query<{ res: { invoiceId: string } }>(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 500, 10500, 'cash', '', '', false, '', '', NULL, 'pg-ret-inv-paid') AS res`,
+        [UID_SALES, custId, JSON.stringify([{ productId: 'prod-pg-ret', quantity: 2 }])]
+      );
+      const invPaidId = invPaidRes.rows[0].res.invoiceId;
+      const paidItemId = (
+        await conn1.query<{ id: string }>(`SELECT id FROM public.invoice_items WHERE invoice_id = $1`, [invPaidId])
+      ).rows[0].id;
+
+      const fullPaidCashRet = await conn1.query<{ res: any }>(
+        `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'cash_refund', 'Full goods cash refund on paid invoice', 'pg-ret-paid-full') AS res`,
+        [UID_ACCOUNTANT, invPaidId, JSON.stringify([{ invoiceItemId: paidItemId, quantity: 2, isDamaged: false }])]
+      );
+      assert.equal(fullPaidCashRet.rows[0].res.totalReturnPiasters, 10000);
+      assert.equal(fullPaidCashRet.rows[0].res.invoiceStatus, 'returned');
+      assert.equal(fullPaidCashRet.rows[0].res.invoiceRemainingPiasters, 0);
+
+      // Case 7b: Unpaid invoice with delivery fee (goods=5,000 + delivery=500 = 5,500; paid=0):
+      // Returning all goods via credit_to_account leaves remaining_piasters=500 and MUST NOT mark status='returned'
+      const invDelFeeRes = await conn1.query<{ res: { invoiceId: string } }>(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 500, 0, 'cash', '', '', false, '', '', NULL, 'pg-ret-inv-delfee') AS res`,
+        [UID_SALES, custId, JSON.stringify([{ productId: 'prod-pg-ret', quantity: 1 }])]
+      );
+      const invDelFeeId = invDelFeeRes.rows[0].res.invoiceId;
+      const delFeeItemId = (
+        await conn1.query<{ id: string }>(`SELECT id FROM public.invoice_items WHERE invoice_id = $1`, [invDelFeeId])
+      ).rows[0].id;
+
+      const delFeeRet = await conn1.query<{ res: any }>(
+        `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'credit_to_account', 'Returned goods only, delivery fee still due', 'pg-ret-delfee-cred') AS res`,
+        [UID_ACCOUNTANT, invDelFeeId, JSON.stringify([{ invoiceItemId: delFeeItemId, quantity: 1, isDamaged: false }])]
+      );
+      assert.equal(delFeeRet.rows[0].res.invoiceRemainingPiasters, 500);
+      assert.equal(delFeeRet.rows[0].res.invoiceStatus, 'partially_returned');
+
+      // Payment for the remaining 500 delivery fee succeeds!
+      await conn1.query(
+        `SELECT public.record_payment_atomic($1::uuid, $2, 500, 'cash', $3, '', 'Collect delivery fee', 'pg-pay-delfee-500') AS res`,
+        [UID_ACCOUNTANT, custId, invDelFeeId]
+      );
+
+      // Case 9: Real PostgreSQL multi-connection concurrency race on cash_refund cap
+      // Invoice 10,000 total, 4,000 paid -> two concurrent 3,000 cash_refunds (total 6,000 > 4,000 paid): ONLY ONE succeeds!
+      const invRaceRes = await conn1.query<{ res: { invoiceId: string } }>(
+        `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 4000, 'cash', '', '', false, '', '', NULL, 'pg-ret-inv-race') AS res`,
+        [UID_SALES, custId, JSON.stringify([{ productId: 'prod-pg-ret2', quantity: 10 }])]
+      );
+      const invRaceId = invRaceRes.rows[0].res.invoiceId;
+      const raceItemId = (
+        await conn1.query<{ id: string }>(`SELECT id FROM public.invoice_items WHERE invoice_id = $1`, [invRaceId])
+      ).rows[0].id;
+
+      const raceOutcomes = await Promise.allSettled([
+        conn1.query(
+          `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'cash_refund', 'Concurrent cash refund A', 'pg-ret-race-1') AS res`,
+          [UID_ACCOUNTANT, invRaceId, JSON.stringify([{ invoiceItemId: raceItemId, quantity: 3, isDamaged: false }])]
+        ),
+        conn2.query(
+          `SELECT public.process_return_atomic($1::uuid, $2, $3::jsonb, 'cash_refund', 'Concurrent cash refund B', 'pg-ret-race-2') AS res`,
+          [UID_ACCOUNTANT, invRaceId, JSON.stringify([{ invoiceItemId: raceItemId, quantity: 3, isDamaged: false }])]
+        ),
+      ]);
+      assert.equal(raceOutcomes.filter((r) => r.status === 'fulfilled').length, 1);
+      const raceRej = raceOutcomes.filter((r) => r.status === 'rejected');
+      assert.equal(raceRej.length, 1);
+      assert.match(String((raceRej[0] as PromiseRejectedResult).reason), /CASH_REFUND_EXCEEDS_PAID_AMOUNT/);
+
+      const reconFinal = await conn3.query<{ res: { driftPiasters: number } }>(
+        `SELECT public.reconcile_customer_balance($1::uuid, $2) AS res`,
+        [UID_ACCOUNTANT, custId]
+      );
+      assert.equal(reconFinal.rows[0].res.driftPiasters, 0);
+    });
+
+    it('9. Finding #2 Remediation: enforces service_role least-privilege grants, delivery_status protection, audit_logs RPC, and TRUNCATE guards', async () => {
+      const readOnlyProtectedTables = [
+        'customer_ledger_transactions',
+        'payments',
+        'returns',
+        'return_items',
+        'stock_movements',
+        'stock_purchases',
+        'stock_purchase_items',
+        'cash_register_entries',
+        'cash_register_closings',
+        'driver_cash_handovers',
+        'expenses',
+        'deliveries',
+        'delivery_items',
+        'invoice_items',
+        'erp_idempotency_keys',
+        'audit_logs',
+      ];
+
+      for (const tbl of readOnlyProtectedTables) {
+        const priv = await conn1.query<{
+          sel: boolean;
+          ins: boolean;
+          upd: boolean;
+          del: boolean;
+          trn: boolean;
+        }>(
+          `SELECT
+             has_table_privilege('service_role', $1, 'SELECT') AS sel,
+             has_table_privilege('service_role', $1, 'INSERT') AS ins,
+             has_table_privilege('service_role', $1, 'UPDATE') AS upd,
+             has_table_privilege('service_role', $1, 'DELETE') AS del,
+             has_table_privilege('service_role', $1, 'TRUNCATE') AS trn`,
+          [`public.${tbl}`]
+        );
+        assert.deepEqual(
+          priv.rows[0],
+          { sel: true, ins: false, upd: false, del: false, trn: false },
+          `Expected SELECT-only service_role privilege on public.${tbl}`
+        );
+      }
+
+      // Invoices: delivery_status UPDATE MUST be revoked from service_role; notes UPDATE allowed
+      const invColPriv = await conn1.query<{
+        upd_delivery: boolean;
+        upd_notes: boolean;
+        upd_paid: boolean;
+        trn: boolean;
+      }>(
+        `SELECT
+           has_column_privilege('service_role', 'public.invoices', 'delivery_status', 'UPDATE') AS upd_delivery,
+           has_column_privilege('service_role', 'public.invoices', 'notes', 'UPDATE') AS upd_notes,
+           has_column_privilege('service_role', 'public.invoices', 'paid_piasters', 'UPDATE') AS upd_paid,
+           has_table_privilege('service_role', 'public.invoices', 'TRUNCATE') AS trn`
+      );
+      assert.deepEqual(invColPriv.rows[0], {
+        upd_delivery: false,
+        upd_notes: true,
+        upd_paid: false,
+        trn: false,
+      });
+
+      // Drivers: held_cash_piasters UPDATE/INSERT revoked from service_role
+      const drvColPriv = await conn1.query<{
+        ins_held: boolean;
+        upd_held: boolean;
+        upd_name: boolean;
+        del: boolean;
+        trn: boolean;
+      }>(
+        `SELECT
+           has_column_privilege('service_role', 'public.drivers', 'held_cash_piasters', 'INSERT') AS ins_held,
+           has_column_privilege('service_role', 'public.drivers', 'held_cash_piasters', 'UPDATE') AS upd_held,
+           has_column_privilege('service_role', 'public.drivers', 'full_name', 'UPDATE') AS upd_name,
+           has_table_privilege('service_role', 'public.drivers', 'DELETE') AS del,
+           has_table_privilege('service_role', 'public.drivers', 'TRUNCATE') AS trn`
+      );
+      assert.deepEqual(drvColPriv.rows[0], {
+        ins_held: false,
+        upd_held: false,
+        upd_name: true,
+        del: false,
+        trn: false,
+      });
+
+      const custId = (
+        await conn1.query<{ id: string }>(`SELECT id FROM public.customers LIMIT 1`)
+      ).rows[0].id;
+      const invId = (
+        await conn1.query<{ id: string }>(`SELECT id FROM public.invoices LIMIT 1`)
+      ).rows[0].id;
+
+      // Adversarial direct DML & TRUNCATE checks as service_role
+      const expectServiceRoleReject = async (sql: string, params: unknown[], pattern: RegExp) => {
+        await conn1.query('BEGIN');
+        try {
+          await conn1.query(`SET LOCAL SESSION AUTHORIZATION service_role`);
+          await assert.rejects(conn1.query(sql, params), pattern);
+        } finally {
+          await conn1.query('ROLLBACK');
+        }
+      };
+
+      await expectServiceRoleReject(
+        `INSERT INTO public.customer_ledger_transactions (id, customer_id, entry_type, debit_piasters, credit_piasters, reference_type, reference_id, actor_uid)
+         VALUES ('forged-led', $1, 'payment_credit', 0, 1000, 'manual', 'forged', 'forged')`,
+        [custId],
+        /permission denied/
+      );
+      await expectServiceRoleReject(
+        `INSERT INTO public.payments (id, payment_number, customer_id, amount_piasters, payment_method, source_type, received_by_uid, idempotency_key)
+         VALUES ('forged-pay', 'PAY-FORGED', $1, 1000, 'cash', 'office', 'forged', 'forged-pay-idem')`,
+        [custId],
+        /permission denied/
+      );
+      await expectServiceRoleReject(
+        `INSERT INTO public.cash_register_entries (id, entry_type, direction, amount_piasters, reference_type, reference_id, actor_uid)
+         VALUES ('forged-cash', 'opening_float', 'in', 1000, 'manual', 'forged', 'forged')`,
+        [],
+        /permission denied/
+      );
+      await expectServiceRoleReject(
+        `INSERT INTO public.stock_movements (id, product_id, movement_type, quantity_delta, previous_base_qty, new_base_qty, reference_type, reference_id, actor_uid)
+         VALUES ('forged-stk', 'prod-pg-stock', 'manual_adjustment', 100, 0, 100, 'manual', 'forged', 'forged')`,
+        [],
+        /permission denied/
+      );
+      await expectServiceRoleReject(
+        `INSERT INTO public.audit_logs (id, actor_uid, actor_email, actor_role, action, target_type, target_id, summary)
+         VALUES ('forged-aud', 'x', 'x@x.com', 'OWNER', 'FORGED', 'x', 'x', 'forged')`,
+        [],
+        /permission denied/
+      );
+      await expectServiceRoleReject(
+        `UPDATE public.invoices SET delivery_status = 'delivered' WHERE id = $1`,
+        [invId],
+        /permission denied/
+      );
+      await expectServiceRoleReject(
+        `UPDATE public.drivers SET held_cash_piasters = 0 WHERE id = 'drv-pg-1'`,
+        [],
+        /permission denied/
+      );
+      await expectServiceRoleReject(
+        `TRUNCATE TABLE public.customer_ledger_transactions`,
+        [],
+        /permission denied/
+      );
+      await expectServiceRoleReject(
+        `TRUNCATE TABLE public.audit_logs`,
+        [],
+        /permission denied/
+      );
+
+      // Even table owner (postgres) cannot UPDATE/DELETE audit_logs or return_items or TRUNCATE protected tables
+      await assert.rejects(
+        conn1.query(`DELETE FROM public.audit_logs WHERE id = (SELECT id FROM public.audit_logs LIMIT 1)`),
+        /IMMUTABLE_LEDGER_RECORD/
+      );
+      await assert.rejects(
+        conn1.query(`TRUNCATE TABLE public.audit_logs`),
+        /TRUNCATE_FORBIDDEN/
+      );
+      await assert.rejects(
+        conn1.query(`TRUNCATE TABLE public.customer_ledger_transactions`),
+        /TRUNCATE_FORBIDDEN/
+      );
+      await assert.rejects(
+        conn1.query(`TRUNCATE TABLE public.returns CASCADE`),
+        /TRUNCATE_FORBIDDEN/
+      );
+      await assert.rejects(
+        conn1.query(`UPDATE public.invoices SET delivery_status = 'delivered' WHERE id = $1`, [invId]),
+        /INVOICE_DIRECT_FINANCIAL_UPDATE_FORBIDDEN/
+      );
+
+      // Authorized service_role operations: write_audit_log_atomic + delivery RPCs updating delivery_status via erp_ledger_writer
+      await conn1.query('BEGIN');
+      try {
+        await conn1.query(`SET LOCAL SESSION AUTHORIZATION service_role`);
+        const audRes = await conn1.query<{ id: string }>(
+          `SELECT public.write_audit_log_atomic($1, 'owner@example.com', 'OWNER', 'REMEDIATION_TEST_AUDIT', 'system', '005', 'Verified controlled audit log RPC', '{}'::jsonb) AS id`,
+          [UID_OWNER]
+        );
+        assert.ok(audRes.rows[0].id.startsWith('aud-'));
+
+        const delInvRes = await conn1.query<{ res: { invoiceId: string } }>(
+          `SELECT public.confirm_invoice_atomic($1::uuid, $2, $3::jsonb, 0, 0, 0, 'cash', '', '', false, '', '', NULL, 'pg-del-priv-inv') AS res`,
+          [UID_SALES, custId, JSON.stringify([{ productId: 'prod-pg-ret2', quantity: 1 }])]
+        );
+        const delAssign = await conn1.query<{ res: { deliveryId: string } }>(
+          `SELECT public.assign_driver_delivery_atomic($1::uuid, $2, 'drv-pg-1', 'pg-del-priv-assign') AS res`,
+          [UID_WAREHOUSE, delInvRes.rows[0].res.invoiceId]
+        );
+        await conn1.query(
+          `SELECT public.update_delivery_status_atomic($1::uuid, $2, 'delivered', 0, 'Proof', '', 'pg-del-priv-done') AS res`,
+          [UID_DRIVER_1, delAssign.rows[0].res.deliveryId]
+        );
+        const invDelStatus = await conn1.query<{ delivery_status: string }>(
+          `SELECT delivery_status FROM public.invoices WHERE id = $1`,
+          [delInvRes.rows[0].res.invoiceId]
+        );
+        assert.equal(invDelStatus.rows[0].delivery_status, 'delivered');
+        await conn1.query('ROLLBACK');
+      } catch (err) {
+        await conn1.query('ROLLBACK');
+        throw err;
+      }
+
+      // authenticated & anon cannot execute write_audit_log_atomic
+      for (const lowRole of ['anon', 'authenticated'] as const) {
+        await conn1.query('BEGIN');
+        try {
+          await conn1.query(`SET LOCAL SESSION AUTHORIZATION ${lowRole}`);
+          await assert.rejects(
+            conn1.query(
+              `SELECT public.write_audit_log_atomic('x', 'x@x.com', 'OWNER', 'X', 'x', 'x', 'x', '{}'::jsonb)`
+            ),
+            /permission denied/
+          );
+        } finally {
+          await conn1.query('ROLLBACK');
+        }
+      }
+
+      // Security metadata check on new functions
+      const newFnMeta = await conn1.query<{ proname: string; prosecdef: boolean; proconfig: string[] | null }>(
+        `SELECT proname, prosecdef, proconfig
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public'
+           AND proname IN ('erp_forbid_truncate', 'write_audit_log_atomic', 'erp_guard_invoice_mutation')`
+      );
+      const truncFn = newFnMeta.rows.find((r) => r.proname === 'erp_forbid_truncate')!;
+      assert.equal(truncFn.prosecdef, false);
+      assert.ok(truncFn.proconfig?.includes('search_path=public, pg_temp'));
+
+      const auditRpcFn = newFnMeta.rows.find((r) => r.proname === 'write_audit_log_atomic')!;
+      assert.equal(auditRpcFn.prosecdef, true);
+      assert.ok(auditRpcFn.proconfig?.includes('search_path=public, pg_temp'));
     });
   }
 );

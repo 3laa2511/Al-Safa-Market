@@ -432,18 +432,38 @@ export async function writeAuditLog(
     metadata?: Record<string, unknown>;
   }
 ): Promise<void> {
-  const { error } = await supabase.from('audit_logs').insert({
-    id: makeSafeId('audit'),
-    actor_uid: input.actorUid,
-    actor_email: input.actorEmail,
-    actor_role: input.actorRole,
-    action: input.action,
-    target_type: input.targetType,
-    target_id: input.targetId,
-    summary: input.summary.slice(0, 300),
-    metadata: input.metadata ?? {},
+  const summary = input.summary.slice(0, 300);
+  const metadata = input.metadata ?? {};
+  const { error } = await supabase.rpc('write_audit_log_atomic', {
+    p_actor_uid: input.actorUid,
+    p_actor_email: input.actorEmail,
+    p_actor_role: input.actorRole,
+    p_action: input.action,
+    p_target_type: input.targetType,
+    p_target_id: input.targetId,
+    p_summary: summary,
+    p_metadata: metadata,
   });
   if (error) {
+    // Backward-safe fallback if Migration 005 has not been applied to a pre-005 database
+    const msg = error.message || '';
+    if (msg.includes('write_audit_log_atomic') || error.code === 'PGRST202' || error.code === '42883') {
+      const { error: fallbackError } = await supabase.from('audit_logs').insert({
+        id: makeSafeId('audit'),
+        actor_uid: input.actorUid,
+        actor_email: input.actorEmail,
+        actor_role: input.actorRole,
+        action: input.action,
+        target_type: input.targetType,
+        target_id: input.targetId,
+        summary,
+        metadata,
+      });
+      if (fallbackError) {
+        console.warn('Audit log write skipped:', fallbackError.message);
+      }
+      return;
+    }
     console.warn('Audit log write skipped:', error.message);
   }
 }
