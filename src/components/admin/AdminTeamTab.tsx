@@ -49,6 +49,8 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
   const { lang, t } = usePreferences();
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
+  const [driverPhone, setDriverPhone] = useState('');
+  const [driverVehicleInfo, setDriverVehicleInfo] = useState('');
   const [role, setRole] = useState<AdminRole>('MANAGER');
   const [permissions, setPermissions] = useState<AdminPermissions>(
     ROLE_DEFAULT_PERMISSIONS.MANAGER
@@ -63,19 +65,35 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
   const handleInvite = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email.trim()) return;
+    if (role === 'DRIVER' && (!displayName.trim() || !driverPhone.trim())) {
+      onNotify('err', t.admin.administrators.driverFieldsRequiredError);
+      return;
+    }
     setSubmitting(true);
     try {
       await inviteAdmin({
         email: email.trim().toLowerCase(),
         displayName: displayName.trim(),
+        driverPhone: role === 'DRIVER' ? driverPhone.trim() : undefined,
+        driverVehicleInfo: role === 'DRIVER' ? driverVehicleInfo.trim() : undefined,
         role,
         permissions,
       });
       setEmail('');
       setDisplayName('');
+      setDriverPhone('');
+      setDriverVehicleInfo('');
       onNotify('ok', t.admin.actionSavedSuccess);
-    } catch {
-      onNotify('err', t.admin.actionErrorGeneric);
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        (err.message === 'DRIVER_PROVISIONING_FIELDS_REQUIRED' ||
+          err.message === 'INVALID_DRIVER_PHONE')
+      ) {
+        onNotify('err', t.admin.administrators.driverFieldsRequiredError);
+      } else {
+        onNotify('err', t.admin.actionErrorGeneric);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -179,9 +197,11 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
           <div>
             <label className="block text-xs font-bold mb-1">
               {t.admin.administrators.displayNameLabel}
+              {role === 'DRIVER' ? ' *' : ''}
             </label>
             <input
               type="text"
+              required={role === 'DRIVER'}
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
               className={INPUT_CLASS}
@@ -205,26 +225,62 @@ export const AdminTeamTab: React.FC<AdminTeamTabProps> = ({
           </div>
         </div>
 
+        {role === 'DRIVER' && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 rounded-xl bg-[#F6F7F4] dark:bg-[#1C222B] border border-[#E2E5E0] dark:border-white/10">
+            <div>
+              <label className="block text-xs font-bold mb-1">
+                {t.admin.administrators.driverPhoneLabel}
+              </label>
+              <input
+                type="tel"
+                dir="ltr"
+                required
+                value={driverPhone}
+                onChange={(e) => setDriverPhone(e.target.value)}
+                placeholder="010XXXXXXXX"
+                className={`${INPUT_CLASS} text-left`}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold mb-1">
+                {t.admin.administrators.driverVehicleLabel}
+              </label>
+              <input
+                type="text"
+                value={driverVehicleInfo}
+                onChange={(e) => setDriverVehicleInfo(e.target.value)}
+                className={INPUT_CLASS}
+              />
+            </div>
+          </div>
+        )}
+
         <div>
           <span className="block text-xs font-bold mb-2">
             {t.admin.administrators.permissionsLabel}
           </span>
+          {role === 'DRIVER' && (
+            <p className="text-xs text-[#687078] dark:text-[#9CA3AF] mb-2">
+              {t.admin.administrators.driverPermissionsLockedNote}
+            </p>
+          )}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
             {PERMISSION_KEYS.map((key) => {
-              const isLockedAdminPerm = key === 'manageAdmins' && role !== 'OWNER';
+              const isLockedPerm =
+                role === 'DRIVER' || (key === 'manageAdmins' && role !== 'OWNER');
               return (
                 <label
                   key={key}
                   className={`flex items-center gap-2 p-2 rounded-xl border border-[#E2E5E0] dark:border-white/10 text-xs font-semibold ${
-                    isLockedAdminPerm ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                    isLockedPerm ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
                   }`}
                 >
                   <input
                     type="checkbox"
-                    disabled={isLockedAdminPerm}
-                    checked={isLockedAdminPerm ? false : Boolean(permissions[key])}
+                    disabled={isLockedPerm}
+                    checked={isLockedPerm ? false : Boolean(permissions[key])}
                     onChange={(e) => {
-                      if (isLockedAdminPerm) return;
+                      if (isLockedPerm) return;
                       setPermissions((prev) => ({ ...prev, [key]: e.target.checked }));
                     }}
                     className="w-4 h-4 accent-[#F97316]"

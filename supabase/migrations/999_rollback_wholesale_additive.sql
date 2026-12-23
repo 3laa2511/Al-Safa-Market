@@ -29,7 +29,16 @@ BEGIN
   END IF;
 END $$;
 
--- 1. Drop Wholesale RPCs
+-- 1. Drop Wholesale & Phase 2.1 RPCs
+DROP FUNCTION IF EXISTS public.update_product_flags_atomic(uuid, text, boolean, boolean, boolean, boolean, boolean, text);
+DROP FUNCTION IF EXISTS public.update_admin_order_status_atomic(uuid, text, text, text, text);
+DROP FUNCTION IF EXISTS public.revoke_admin_user_access_atomic(uuid, uuid, text, text);
+DROP FUNCTION IF EXISTS public.revoke_admin_invitation_atomic(uuid, text, text);
+DROP FUNCTION IF EXISTS public.update_admin_user_role_atomic(uuid, uuid, text, jsonb, text, text, text, text, text, text);
+DROP FUNCTION IF EXISTS public.create_admin_invitation_atomic(uuid, text, text, text, text, jsonb, timestamptz, text, text, text, text);
+DROP FUNCTION IF EXISTS public.accept_admin_invitation_atomic(uuid, text, text);
+DROP FUNCTION IF EXISTS public.bootstrap_primary_owner_atomic(uuid, text, text, text);
+DROP FUNCTION IF EXISTS public.erp_sanitize_admin_permissions(jsonb, text);
 DROP FUNCTION IF EXISTS public.deactivate_product_unit_atomic(uuid, text, text, text);
 DROP FUNCTION IF EXISTS public.upsert_product_unit_atomic(uuid, text, text, text, integer, bigint, text, boolean, boolean, text, text);
 DROP FUNCTION IF EXISTS public.deactivate_customer_price_atomic(uuid, text, text, text);
@@ -71,6 +80,16 @@ DROP FUNCTION IF EXISTS public.erp_apply_invoice_financial_update(text, text, bi
 DROP FUNCTION IF EXISTS public.erp_apply_customer_ledger_update(text, bigint, bigint, bigint, bigint);
 DROP FUNCTION IF EXISTS public.assert_inventory_owned_by_wholesale();
 DROP FUNCTION IF EXISTS public.assert_erp_actor_permission(uuid, text[]);
+
+-- 1b. Drop Additive Phase 2.1 Columns on Legacy Tables
+DO $$
+BEGIN
+  IF to_regclass('public.admin_invitations') IS NOT NULL THEN
+    ALTER TABLE public.admin_invitations
+      DROP COLUMN IF EXISTS driver_vehicle_info,
+      DROP COLUMN IF EXISTS driver_phone;
+  END IF;
+END $$;
 
 -- 2. Drop Views
 DROP VIEW IF EXISTS public.driver_cash_summary_view;

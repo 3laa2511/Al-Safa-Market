@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DELEGATED_ADMIN_ROLES,
   evaluateInvitationAcceptance,
   evaluateOwnerBootstrap,
+  getDefaultPermissionsForRole,
   isPrimaryOwnerEmail,
+  isValidAdminRole,
   isValidDelegatedRole,
   isValidDocId,
   isValidInviteEmail,
+  NO_ADMIN_PERMISSIONS,
   PRIMARY_OWNER_EMAIL,
   sanitizeAdminPermissions,
+  validateDriverProvisioningInput,
   validateOwnerUidPin,
   validateRevokeInput,
   validateRoleUpdateInput,
@@ -102,17 +107,32 @@ test('evaluateOwnerBootstrap enforces one-time initialization, verified email, a
   });
 });
 
-test('invite validation forbids inviting primary owner or invalid emails/roles', () => {
+test('invite validation supports ERP & legacy delegated roles while forbidding primary owner and invalid roles', () => {
   assert.equal(isValidInviteEmail(PRIMARY_OWNER_EMAIL), false);
   assert.equal(isValidInviteEmail('not-an-email'), false);
   assert.equal(isValidInviteEmail('manager@example.com'), true);
   assert.equal(isValidDelegatedRole('OWNER'), false);
+  assert.equal(isValidAdminRole('OWNER'), true);
   assert.equal(isValidDelegatedRole('SUPER_ADMIN'), false);
-  assert.equal(isValidDelegatedRole('MANAGER'), true);
-  assert.equal(isValidDelegatedRole('CATALOG_EDITOR'), true);
+  assert.equal(isValidAdminRole('SUPER_ADMIN'), false);
+
+  for (const role of [
+    'MANAGER',
+    'SALES_EMPLOYEE',
+    'WAREHOUSE_EMPLOYEE',
+    'ACCOUNTANT',
+    'DRIVER',
+    'CATALOG_EDITOR',
+    'ORDER_MANAGER',
+    'SUPPORT_VIEWER',
+  ] as const) {
+    assert.equal(DELEGATED_ADMIN_ROLES.includes(role), true);
+    assert.equal(isValidDelegatedRole(role), true);
+    assert.equal(isValidAdminRole(role), true);
+  }
 });
 
-test('sanitizeAdminPermissions strips unknown keys and prevents manageAdmins escalation on delegated roles', () => {
+test('sanitizeAdminPermissions enforces zero storefront permissions for DRIVER and strips manageAdmins on delegated roles', () => {
   const sanitized = sanitizeAdminPermissions(
     {
       manageProducts: true,
@@ -127,23 +147,91 @@ test('sanitizeAdminPermissions strips unknown keys and prevents manageAdmins esc
   assert.equal(sanitized.manageAdmins, false);
   assert.equal('arbitraryInjectedFlag' in sanitized, false);
 
+  const driverPerms = sanitizeAdminPermissions(
+    {
+      manageProducts: true,
+      manageOrders: true,
+      managePrices: true,
+      manageAdmins: true,
+      viewAuditLogs: true,
+    },
+    'DRIVER'
+  );
+  assert.deepEqual(driverPerms, NO_ADMIN_PERMISSIONS);
+  assert.deepEqual(getDefaultPermissionsForRole('DRIVER'), NO_ADMIN_PERMISSIONS);
+  assert.equal(getDefaultPermissionsForRole('WAREHOUSE_EMPLOYEE').manageProducts, true);
+  assert.equal(getDefaultPermissionsForRole('SALES_EMPLOYEE').manageOrders, true);
+  assert.equal(getDefaultPermissionsForRole('ACCOUNTANT').viewAuditLogs, true);
+
   const ownerPerms = sanitizeAdminPermissions({}, 'OWNER');
   assert.equal(ownerPerms.manageAdmins, true);
   assert.equal(ownerPerms.viewAuditLogs, true);
 });
 
-test('evaluateInvitationAcceptance rejects expired, mismatched, invalid-role, or revoked invites', () => {
+test('validateDriverProvisioningInput enforces required driver name and valid phone when provisioning a DRIVER', () => {
+  const missingFields = validateDriverProvisioningInput({
+    role: 'DRIVER',
+    displayName: '   ',
+    driverPhone: '',
+    requireFieldsForDriver: true,
+  });
+  assert.equal(missingFields.valid, false);
+  if (!missingFields.valid) {
+    assert.equal(missingFields.code, 'DRIVER_PROVISIONING_FIELDS_REQUIRED');
+  }
+
+  const badPhone = validateDriverProvisioningInput({
+    role: 'DRIVER',
+    displayName: 'سائق التوصيل',
+    driverPhone: '123',
+    requireFieldsForDriver: true,
+  });
+  assert.equal(badPhone.valid, false);
+  if (!badPhone.valid) {
+    assert.equal(badPhone.code, 'INVALID_DRIVER_PHONE');
+  }
+
+  const okDriver = validateDriverProvisioningInput({
+    role: 'DRIVER',
+    displayName: ' حسن محمد ',
+    driverPhone: ' 01012345678 ',
+    driverVehicleInfo: ' فان جامبو ',
+    requireFieldsForDriver: true,
+  });
+  assert.deepEqual(okDriver, {
+    valid: true,
+    displayName: 'حسن محمد',
+    driverPhone: '01012345678',
+    driverVehicleInfo: 'فان جامبو',
+  });
+});
+
+test('evaluateInvitationAcceptance supports ERP roles and rejects expired, mismatched, invalid-role, missing-driver-phone, or revoked invites', () => {
   const now = Date.UTC(2026, 6, 1, 12, 0, 0);
 
-  const ok = evaluateInvitationAcceptance({
-    callerEmail: 'mgr@example.com',
-    inviteEmail: 'mgr@example.com',
+  for (const role of ['MANAGER', 'SALES_EMPLOYEE', 'WAREHOUSE_EMPLOYEE', 'ACCOUNTANT', 'DRIVER'] as const) {
+    const ok = evaluateInvitationAcceptance({
+      callerEmail: `${role.toLowerCase()}@example.com`,
+      inviteEmail: `${role.toLowerCase()}@example.com`,
+      inviteStatus: 'pending',
+      inviteRole: role,
+      expiresAtMs: now + 60_000,
+      driverPhone: role === 'DRIVER' ? '01098765432' : undefined,
+      nowMs: now,
+    });
+    assert.deepEqual(ok, { allowed: true, role });
+  }
+
+  const driverMissingPhone = evaluateInvitationAcceptance({
+    callerEmail: 'drv@example.com',
+    inviteEmail: 'drv@example.com',
     inviteStatus: 'pending',
-    inviteRole: 'MANAGER',
+    inviteRole: 'DRIVER',
     expiresAtMs: now + 60_000,
+    driverPhone: '',
     nowMs: now,
   });
-  assert.equal(ok.allowed, true);
+  assert.deepEqual(driverMissingPhone, { allowed: false, reason: 'DRIVER_PHONE_REQUIRED' });
 
   const expired = evaluateInvitationAcceptance({
     callerEmail: 'mgr@example.com',
@@ -185,6 +273,17 @@ test('evaluateInvitationAcceptance rejects expired, mismatched, invalid-role, or
     nowMs: now,
   });
   assert.deepEqual(revokedReaccept, { allowed: false, reason: 'ADMIN_REVOKED_OR_DISABLED' });
+
+  const disabledReaccept = evaluateInvitationAcceptance({
+    callerEmail: 'mgr@example.com',
+    inviteEmail: 'mgr@example.com',
+    inviteStatus: 'pending',
+    inviteRole: 'WAREHOUSE_EMPLOYEE',
+    expiresAtMs: now + 60_000,
+    existingAdminStatus: 'disabled',
+    nowMs: now,
+  });
+  assert.deepEqual(disabledReaccept, { allowed: false, reason: 'ADMIN_REVOKED_OR_DISABLED' });
 });
 
 test('validateRoleUpdateInput and validateRevokeInput prevent self-lock, primary owner mutation, and OWNER escalation', () => {
@@ -219,7 +318,7 @@ test('validateRoleUpdateInput and validateRevokeInput prevent self-lock, primary
     actorUid: 'uid-owner',
     targetUid: 'uid-2',
     targetEmail: 'mgr@example.com',
-    nextRole: 'ORDER_MANAGER',
+    nextRole: 'WAREHOUSE_EMPLOYEE',
     nextStatus: 'active',
   });
   assert.equal(validUpdate.valid, true);

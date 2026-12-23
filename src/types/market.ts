@@ -326,6 +326,10 @@ export interface EmailServiceStatus {
 export type AdminRole =
   | 'OWNER'
   | 'MANAGER'
+  | 'SALES_EMPLOYEE'
+  | 'WAREHOUSE_EMPLOYEE'
+  | 'ACCOUNTANT'
+  | 'DRIVER'
   | 'CATALOG_EDITOR'
   | 'ORDER_MANAGER'
   | 'SUPPORT_VIEWER';
@@ -348,6 +352,7 @@ export interface AdminUserRecord {
   uid: string;
   email: string;
   displayName?: string;
+  phone?: string;
   role: AdminRole;
   status: 'active' | 'disabled' | 'revoked';
   permissions: AdminPermissions;
@@ -361,9 +366,11 @@ export interface AdminInvitationRecord {
   id: string;
   email: string;
   displayName?: string;
+  driverPhone?: string;
+  driverVehicleInfo?: string;
   role: AdminRole;
   permissions: AdminPermissions;
-  status: 'pending' | 'accepted' | 'revoked';
+  status: 'pending' | 'accepted' | 'revoked' | 'expired';
   invitedByEmail: string;
   createdAt?: unknown;
   expiresAt?: unknown;

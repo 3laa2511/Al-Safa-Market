@@ -32,6 +32,10 @@ const MIGRATION_006 = fs.readFileSync(
   path.join(ROOT_DIR, 'supabase/migrations/006_phase2_remaining_privilege_hardening.sql'),
   'utf8'
 );
+const MIGRATION_007 = fs.readFileSync(
+  path.join(ROOT_DIR, 'supabase/migrations/007_phase2_1_app_integration_remediation.sql'),
+  'utf8'
+);
 const ROLLBACK_999 = fs.readFileSync(
   path.join(ROOT_DIR, 'supabase/migrations/999_rollback_wholesale_additive.sql'),
   'utf8'
@@ -156,6 +160,7 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     await db.exec(MIGRATION_004);
     await db.exec(MIGRATION_005);
     await db.exec(MIGRATION_006);
+    await db.exec(MIGRATION_007);
 
     // Seed wholesale ERP staff & drivers (drivers & extra units via audited Migration 006 RPCs)
     await db.exec(`
@@ -264,10 +269,11 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     );
     assert.equal(nonEligible.rows[0].count, '0');
 
-    // 2. Rerun MIGRATION_004 + MIGRATION_005 + MIGRATION_006 idempotently -> still exact same 2 opening_stock rows & preserved stock balances
+    // 2. Rerun MIGRATION_004 + MIGRATION_005 + MIGRATION_006 + MIGRATION_007 idempotently -> still exact same 2 opening_stock rows & preserved stock balances
     await db.exec(MIGRATION_004);
     await db.exec(MIGRATION_005);
     await db.exec(MIGRATION_006);
+    await db.exec(MIGRATION_007);
     const afterRerunCount = await db.query<{ count: string }>(
       `SELECT count(*)::text FROM public.stock_movements WHERE movement_type = 'opening_stock'`
     );
@@ -741,6 +747,7 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
         await assert.rejects(fn, pattern);
       } finally {
         await db.exec('ROLLBACK');
+        await db.exec('SET SESSION AUTHORIZATION postgres');
       }
     };
 
@@ -961,6 +968,8 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     } catch (err) {
       await db.exec('ROLLBACK');
       throw err;
+    } finally {
+      await db.exec('SET SESSION AUTHORIZATION postgres');
     }
 
     await db.query(`UPDATE public.products SET is_active = false WHERE id = 'prod-oil'`);
@@ -1013,6 +1022,8 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     } catch (err) {
       await db.exec('ROLLBACK');
       throw err;
+    } finally {
+      await db.exec('SET SESSION AUTHORIZATION postgres');
     }
     await db.query(`UPDATE public.products SET is_active = true WHERE id = 'prod-oil'`);
 
@@ -1367,6 +1378,8 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     } catch (err) {
       await db.exec('ROLLBACK');
       throw err;
+    } finally {
+      await db.exec('SET SESSION AUTHORIZATION postgres');
     }
     const leftoverCascade = await db.query<{ pu: string; cp: string }>(
       `SELECT
@@ -1464,6 +1477,240 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
     assert.equal(reconCheck.rows[0].res.authoritativeBalancePiasters, 10000); // 4000 + 4000 + 7000 - 5000
   });
 
+  it('Deliverable 12 (Phase 2.1): verifies WAREHOUSE_EMPLOYEE unit RPCs, atomic admin/order/flag RPCs, DRIVER linking, audit rollback, and product FK 23503 handling', async () => {
+    // 1. WAREHOUSE_EMPLOYEE can upsert and deactivate product_units; DRIVER & SALES_EMPLOYEE are rejected
+    const whUnit = await db.query<{ res: { unitId: string; isActive: boolean } }>(
+      `SELECT public.upsert_product_unit_atomic($1::uuid, 'prod-sugar', 'شيكارة 5 كجم', 'Sack 5kg', 5, 4800, 'BAR-WH-5', false, true, 'pu-wh-sack', 'idem-007-wh-pu-1') AS res`,
+      [UID_WAREHOUSE]
+    );
+    assert.equal(whUnit.rows[0].res.unitId, 'pu-wh-sack');
+    assert.equal(whUnit.rows[0].res.isActive, true);
+
+    await assert.rejects(
+      db.query(
+        `SELECT public.upsert_product_unit_atomic($1::uuid, 'prod-sugar', 'شيكارة ثانية', 'Sack 2', 2, 2000, '', false, true, 'pu-drv-fail', 'idem-007-drv-pu')`,
+        [UID_DRIVER_1]
+      ),
+      /FORBIDDEN_ROLE:DRIVER/
+    );
+    await assert.rejects(
+      db.query(
+        `SELECT public.upsert_product_unit_atomic($1::uuid, 'prod-sugar', 'شيكارة ثانية', 'Sack 2', 2, 2000, '', false, true, 'pu-sales-fail', 'idem-007-sales-pu')`,
+        [UID_SALES]
+      ),
+      /FORBIDDEN_ROLE:SALES_EMPLOYEE/
+    );
+
+    const whDeact = await db.query<{ res: { isActive: boolean } }>(
+      `SELECT public.deactivate_product_unit_atomic($1::uuid, 'pu-wh-sack', 'Warehouse phase out', 'idem-007-wh-deact') AS res`,
+      [UID_WAREHOUSE]
+    );
+    assert.equal(whDeact.rows[0].res.isActive, false);
+
+    // 2. Owner bootstrap rejects second UID & writes 0 extra audit rows
+    const beforeOwnerAud = await db.query<{ c: string }>(
+      `SELECT count(*)::text AS c FROM public.audit_logs WHERE action = 'OWNER_BOOTSTRAPPED'`
+    );
+    await assert.rejects(
+      db.query(
+        `SELECT public.bootstrap_primary_owner_atomic($1::uuid, 'alaa.moagaza2016@gmail.com', 'Attacker', 'alaa.moagaza2016@gmail.com')`,
+        ['99999999-9999-4999-8999-999999999991']
+      ),
+      /PRIMARY_OWNER_UID_MISMATCH/
+    );
+    const afterOwnerAud = await db.query<{ c: string }>(
+      `SELECT count(*)::text AS c FROM public.audit_logs WHERE action = 'OWNER_BOOTSTRAPPED'`
+    );
+    assert.equal(afterOwnerAud.rows[0].c, beforeOwnerAud.rows[0].c);
+
+    // 3. Atomic DRIVER invite -> accept (creates linked driver & zero storefront permissions) -> role change/disable -> revoke
+    await assert.rejects(
+      db.query(
+        `SELECT public.create_admin_invitation_atomic($1::uuid, 'inv-drv-fail', 'drvfail@example.com', 'NoPhone', 'DRIVER', '{}'::jsonb, now() + interval '7 days', 'alaa.moagaza2016@gmail.com', '', '', 'idem-inv-drv-fail')`,
+        [UID_OWNER]
+      ),
+      /DRIVER_PROVISIONING_FIELDS_REQUIRED/
+    );
+
+    const uidNewDriver = '88888888-8888-4888-8888-888888888899';
+    const invDrvRes = await db.query<{ res: { invitationId: string } }>(
+      `SELECT public.create_admin_invitation_atomic(
+         $1::uuid, 'inv-drv-new', 'driver.new@example.com', 'سائق جديد', 'DRIVER',
+         '{"manageOrders":true,"manageAdmins":true}'::jsonb, now() + interval '7 days',
+         'alaa.moagaza2016@gmail.com', '01055566677', 'نقل 999', 'idem-inv-drv-new'
+       ) AS res`,
+      [UID_OWNER]
+    );
+    assert.equal(invDrvRes.rows[0].res.invitationId, 'inv-drv-new');
+
+    const acceptDrv = await db.query<{ res: { accepted: boolean; role: string; driverId: string; permissions: Record<string, boolean> } }>(
+      `SELECT public.accept_admin_invitation_atomic($1::uuid, 'driver.new@example.com', 'سائق جديد') AS res`,
+      [uidNewDriver]
+    );
+    assert.equal(acceptDrv.rows[0].res.accepted, true);
+    assert.equal(acceptDrv.rows[0].res.role, 'DRIVER');
+    assert.equal(Boolean(acceptDrv.rows[0].res.driverId), true);
+    assert.equal(acceptDrv.rows[0].res.permissions.manageOrders, false);
+    assert.equal(acceptDrv.rows[0].res.permissions.manageAdmins, false);
+
+    const drvRowAfterAccept = await db.query<{ user_uid: string; is_active: boolean; phone: string }>(
+      `SELECT user_uid::text, is_active, phone FROM public.drivers WHERE id = $1`,
+      [acceptDrv.rows[0].res.driverId]
+    );
+    assert.equal(drvRowAfterAccept.rows[0].user_uid, uidNewDriver);
+    assert.equal(drvRowAfterAccept.rows[0].is_active, true);
+    assert.equal(drvRowAfterAccept.rows[0].phone, '01055566677');
+
+    // Demote DRIVER to SALES_EMPLOYEE -> drivers row becomes inactive atomically
+    await db.query(
+      `SELECT public.update_admin_user_role_atomic($1::uuid, $2::uuid, 'SALES_EMPLOYEE', '{"manageOrders":true,"manageAdmins":true}'::jsonb, 'active', 'alaa.moagaza2016@gmail.com', NULL, '', '', 'idem-role-sales-1')`,
+      [UID_OWNER, uidNewDriver]
+    );
+    const drvAfterDemote = await db.query<{ is_active: boolean }>(
+      `SELECT is_active FROM public.drivers WHERE user_uid = $1::uuid`,
+      [uidNewDriver]
+    );
+    assert.equal(drvAfterDemote.rows[0].is_active, false);
+
+    // Promote back to DRIVER active -> drivers row reactivates atomically
+    await db.query(
+      `SELECT public.update_admin_user_role_atomic($1::uuid, $2::uuid, 'DRIVER', '{}'::jsonb, 'active', 'alaa.moagaza2016@gmail.com', NULL, '', '', 'idem-role-drv-2')`,
+      [UID_OWNER, uidNewDriver]
+    );
+    const drvAfterReactivate = await db.query<{ is_active: boolean }>(
+      `SELECT is_active FROM public.drivers WHERE user_uid = $1::uuid`,
+      [uidNewDriver]
+    );
+    assert.equal(drvAfterReactivate.rows[0].is_active, true);
+
+    // Revoke access -> admin status='revoked', drivers.is_active=false, and re-inviting/accepting fails ADMIN_REVOKED_OR_DISABLED
+    await db.query(
+      `SELECT public.revoke_admin_user_access_atomic($1::uuid, $2::uuid, 'alaa.moagaza2016@gmail.com', 'idem-rev-drv-new')`,
+      [UID_OWNER, uidNewDriver]
+    );
+    const revokedUserCheck = await db.query<{ status: string }>(
+      `SELECT status FROM public.admin_users WHERE uid = $1::uuid`,
+      [uidNewDriver]
+    );
+    assert.equal(revokedUserCheck.rows[0].status, 'revoked');
+    const drvAfterRevoke = await db.query<{ is_active: boolean }>(
+      `SELECT is_active FROM public.drivers WHERE user_uid = $1::uuid`,
+      [uidNewDriver]
+    );
+    assert.equal(drvAfterRevoke.rows[0].is_active, false);
+
+    await db.query(
+      `SELECT public.create_admin_invitation_atomic($1::uuid, 'inv-rev-retry', 'driver.new@example.com', 'سائق', 'SALES_EMPLOYEE', '{"manageOrders":true}'::jsonb, now() + interval '7 days', 'alaa.moagaza2016@gmail.com', '', '', 'idem-inv-rev-retry')`,
+      [UID_OWNER]
+    );
+    await assert.rejects(
+      db.query(
+        `SELECT public.accept_admin_invitation_atomic($1::uuid, 'driver.new@example.com', 'سائق')`,
+        [uidNewDriver]
+      ),
+      /ADMIN_REVOKED_OR_DISABLED/
+    );
+    await db.query(
+      `SELECT public.revoke_admin_invitation_atomic($1::uuid, 'inv-rev-retry', 'idem-cleanup-rev-retry')`,
+      [UID_OWNER]
+    );
+
+    // 4. update_admin_order_status_atomic & update_product_flags_atomic atomicity + simulated audit rollback
+    const ordStatusRes = await db.query<{ res: { ok: boolean; status: string; deduplicated: boolean } }>(
+      `SELECT public.update_admin_order_status_atomic($1::uuid, 'ord-legacy-1', 'confirmed', 'تأكيد إداري', 'idem-007-ord-1') AS res`,
+      [UID_SALES]
+    );
+    assert.equal(ordStatusRes.rows[0].res.status, 'confirmed');
+    assert.equal(ordStatusRes.rows[0].res.deduplicated, false);
+
+    const ordDedupRes = await db.query<{ res: { deduplicated: boolean } }>(
+      `SELECT public.update_admin_order_status_atomic($1::uuid, 'ord-legacy-1', 'delivered', 'Should deduplicate', 'idem-007-ord-1') AS res`,
+      [UID_SALES]
+    );
+    assert.equal(ordDedupRes.rows[0].res.deduplicated, true);
+
+    // Failed flags update post-cutover (is_available on track_stock=true) writes ZERO audit rows
+    const audBeforeFlagFail = await db.query<{ c: string }>(
+      `SELECT count(*)::text AS c FROM public.audit_logs WHERE action = 'PRODUCT_FLAGS_UPDATED' AND target_id = 'prod-sugar'`
+    );
+    await assert.rejects(
+      db.query(
+        `SELECT public.update_product_flags_atomic($1::uuid, 'prod-sugar', NULL, false, NULL, NULL, NULL, 'idem-flag-fail-1')`,
+        [UID_OWNER]
+      ),
+      /LEGACY_STOCK_WRITE_RETIRED/
+    );
+    const audAfterFlagFail = await db.query<{ c: string }>(
+      `SELECT count(*)::text AS c FROM public.audit_logs WHERE action = 'PRODUCT_FLAGS_UPDATED' AND target_id = 'prod-sugar'`
+    );
+    assert.equal(audAfterFlagFail.rows[0].c, audBeforeFlagFail.rows[0].c);
+
+    // Simulated audit failure trigger rolls back BOTH order update AND flag update atomically!
+    await db.exec(`
+      CREATE OR REPLACE FUNCTION public.test_fail_audit_insert_fn()
+      RETURNS trigger
+      LANGUAGE plpgsql
+      AS $$
+      BEGIN
+        IF NEW.action IN ('ORDER_STATUS_UPDATED', 'PRODUCT_FLAGS_UPDATED') THEN
+          RAISE EXCEPTION 'SIMULATED_AUDIT_INSERT_FAILURE';
+        END IF;
+        RETURN NEW;
+      END;
+      $$;
+      DROP TRIGGER IF EXISTS trg_test_fail_audit_insert ON public.audit_logs;
+      CREATE TRIGGER trg_test_fail_audit_insert
+        BEFORE INSERT ON public.audit_logs
+        FOR EACH ROW EXECUTE FUNCTION public.test_fail_audit_insert_fn();
+    `);
+    try {
+      await assert.rejects(
+        db.query(
+          `SELECT public.update_admin_order_status_atomic($1::uuid, 'ord-legacy-1', 'preparing', 'Must rollback', 'idem-007-ord-rb')`,
+          [UID_OWNER]
+        ),
+        /SIMULATED_AUDIT_INSERT_FAILURE/
+      );
+      const ordStatusAfterRb = await db.query<{ status: string }>(
+        `SELECT status FROM public.orders WHERE id = 'ord-legacy-1'`
+      );
+      assert.equal(ordStatusAfterRb.rows[0].status, 'confirmed');
+
+      await assert.rejects(
+        db.query(
+          `SELECT public.update_product_flags_atomic($1::uuid, 'prod-sugar', NULL, NULL, true, NULL, NULL, 'idem-flag-rb')`,
+          [UID_OWNER]
+        ),
+        /SIMULATED_AUDIT_INSERT_FAILURE/
+      );
+      const sugarFeaturedAfterRb = await db.query<{ is_featured: boolean }>(
+        `SELECT is_featured FROM public.products WHERE id = 'prod-sugar'`
+      );
+      assert.equal(sugarFeaturedAfterRb.rows[0].is_featured, false);
+    } finally {
+      await db.exec(`
+        DROP TRIGGER IF EXISTS trg_test_fail_audit_insert ON public.audit_logs;
+        DROP FUNCTION IF EXISTS public.test_fail_audit_insert_fn();
+      `);
+    }
+
+    // Now without failure trigger, flag update commits + 1 audit row
+    await db.query(
+      `SELECT public.update_product_flags_atomic($1::uuid, 'prod-sugar', NULL, NULL, true, NULL, NULL, 'idem-flag-ok')`,
+      [UID_WAREHOUSE]
+    );
+    const sugarFeaturedOk = await db.query<{ is_featured: boolean }>(
+      `SELECT is_featured FROM public.products WHERE id = 'prod-sugar'`
+    );
+    assert.equal(sugarFeaturedOk.rows[0].is_featured, true);
+
+    // 5. Deleting a referenced product throws 23503 / 23001 (preventing silent or inconsistent deletion)
+    await assert.rejects(
+      db.query(`DELETE FROM public.products WHERE id = 'prod-sugar'`),
+      (err: any) => err?.code === '23503' || err?.code === '23001'
+    );
+  });
+
   it('Deliverable 5: rollback script aborts when live financial rows exist and cleanly removes all wholesale tables, functions, roles, memberships & sequences while preserving legacy data', async () => {
     // 1. Live wholesale DB must REFUSE rollback
     await assert.rejects(db.exec(ROLLBACK_999), /ROLLBACK_ABORTED_LIVE_FINANCIAL_DATA_EXISTS/);
@@ -1479,6 +1726,7 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       await cleanDb.exec(MIGRATION_004);
       await cleanDb.exec(MIGRATION_005);
       await cleanDb.exec(MIGRATION_006);
+      await cleanDb.exec(MIGRATION_007);
 
       // Before rollback: verify both internal writer roles and their owner memberships exist
       const preRoles = await cleanDb.query<{ count: string }>(
@@ -1564,10 +1812,24 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
              'create_sales_order_atomic', 'update_sales_order_atomic', 'cancel_sales_order_atomic',
              'update_customer_credit_terms_atomic', 'upsert_driver_atomic',
              'upsert_customer_price_atomic', 'deactivate_customer_price_atomic',
-             'upsert_product_unit_atomic', 'deactivate_product_unit_atomic'
+             'upsert_product_unit_atomic', 'deactivate_product_unit_atomic',
+             'bootstrap_primary_owner_atomic', 'accept_admin_invitation_atomic',
+             'create_admin_invitation_atomic', 'update_admin_user_role_atomic',
+             'revoke_admin_invitation_atomic', 'revoke_admin_user_access_atomic',
+             'update_admin_order_status_atomic', 'update_product_flags_atomic',
+             'erp_sanitize_admin_permissions'
            )`
       );
       assert.equal(leftoverFunctions.rows[0].count, '0');
+
+      const leftoverInviteCols = await cleanDb.query<{ count: string }>(
+        `SELECT count(*)::text
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'admin_invitations'
+           AND column_name IN ('driver_phone', 'driver_vehicle_info')`
+      );
+      assert.equal(leftoverInviteCols.rows[0].count, '0');
 
       const leftoverAuditTriggers = await cleanDb.query<{ count: string }>(
         `SELECT count(*)::text
@@ -1595,13 +1857,14 @@ describe('Wholesale PostgreSQL Migrations, RPCs, Concurrency, Idempotency & RLS 
       );
       assert.equal(postMemberships.rows[0].count, '0');
 
-      // Re-applying 001..006 after clean rollback must succeed cleanly with zero leftover conflicts
+      // Re-applying 001..007 after clean rollback must succeed cleanly with zero leftover conflicts
       await cleanDb.exec(MIGRATION_001);
       await cleanDb.exec(MIGRATION_002);
       await cleanDb.exec(MIGRATION_003);
       await cleanDb.exec(MIGRATION_004);
       await cleanDb.exec(MIGRATION_005);
       await cleanDb.exec(MIGRATION_006);
+      await cleanDb.exec(MIGRATION_007);
       const reappliedRoles = await cleanDb.query<{ count: string }>(
         `SELECT count(*)::text FROM pg_roles WHERE rolname IN ('erp_inventory_writer', 'erp_ledger_writer')`
       );

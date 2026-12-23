@@ -436,9 +436,18 @@ export async function bulkUpdateProducts(
   );
 }
 
-export async function bulkDeleteProducts(ids: string[]): Promise<void> {
-  if (ids.length === 0) return;
-  await adminFetch(
+export interface BulkDeleteProductsResult {
+  ok: boolean;
+  partial?: boolean;
+  deletedIds: string[];
+  failed: Array<{ id: string; code: string; message: string }>;
+}
+
+export async function bulkDeleteProducts(ids: string[]): Promise<BulkDeleteProductsResult> {
+  if (ids.length === 0) {
+    return { ok: true, deletedIds: [], failed: [] };
+  }
+  return adminFetch<BulkDeleteProductsResult>(
     '/api/admin/catalog',
     {
       method: 'DELETE',
@@ -583,6 +592,8 @@ export async function updateOrderStatus(
 export async function inviteAdmin(payload: {
   email: string;
   displayName?: string;
+  driverPhone?: string;
+  driverVehicleInfo?: string;
   role: AdminRole;
   permissions: AdminPermissions;
 }): Promise<{ invitationId: string }> {
@@ -597,6 +608,9 @@ export async function updateAdminRole(payload: {
   role: AdminRole;
   permissions: AdminPermissions;
   status?: 'active' | 'disabled';
+  displayName?: string;
+  driverPhone?: string;
+  driverVehicleInfo?: string;
 }): Promise<void> {
   await adminFetch('/api/admin/team', {
     method: 'PATCH',

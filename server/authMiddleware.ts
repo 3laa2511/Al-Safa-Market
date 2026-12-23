@@ -1,17 +1,18 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { ApiError, getHeader, type ApiRequest } from './httpTypes';
 import {
-  evaluateInvitationAcceptance,
   evaluateOwnerBootstrap,
   FULL_OWNER_PERMISSIONS,
+  getPrimaryOwnerEmail,
   isPrimaryOwnerEmail,
+  isValidAdminRole,
+  isValidDelegatedRole,
   sanitizeAdminPermissions,
-  validateOwnerUidPin,
   type AdminPermissionKey,
   type AdminPermissions,
   type AdminRole,
 } from './rbacLogic';
-import { getSupabaseAdmin, writeAuditLog } from './supabaseAdmin';
+import { getSupabaseAdmin } from './supabaseAdmin';
 
 export interface AuthenticatedAdmin {
   uid: string;
@@ -39,8 +40,37 @@ function getUserDisplayName(user: {
   return raw.trim().slice(0, 120);
 }
 
+function mapOwnerBootstrapRpcError(error: { message?: string }): never {
+  const msg = String(error?.message || 'Owner bootstrap failed.');
+  if (msg.includes('PRIMARY_OWNER_UID_MISMATCH')) {
+    throw new ApiError(403, 'PRIMARY_OWNER_UID_MISMATCH', 'Primary owner already locked to another UID.');
+  }
+  if (msg.includes('NOT_PRIMARY_OWNER_EMAIL')) {
+    throw new ApiError(403, 'BOOTSTRAP_NOT_PRIMARY_OWNER_EMAIL', 'Account is not the designated primary owner.');
+  }
+  throw new ApiError(500, 'OWNER_BOOTSTRAP_FAILED', msg);
+}
+
+function mapInviteAcceptRpcError(error: { message?: string }): never {
+  const msg = String(error?.message || 'Invitation acceptance failed.');
+  if (msg.includes('ADMIN_REVOKED_OR_DISABLED')) {
+    throw new ApiError(403, 'ADMIN_REVOKED_OR_DISABLED', 'Administrator account is revoked or disabled.');
+  }
+  if (msg.includes('ADMIN_EMAIL_UID_CONFLICT')) {
+    throw new ApiError(409, 'ADMIN_EMAIL_UID_CONFLICT', 'Email is already bound to another administrator account.');
+  }
+  if (msg.includes('DRIVER_PHONE_REQUIRED')) {
+    throw new ApiError(
+      409,
+      'DRIVER_PHONE_REQUIRED',
+      'Driver invitation is missing required phone information.'
+    );
+  }
+  throw new ApiError(500, 'ADMIN_ACTIVATION_FAILED', msg);
+}
+
 async function resolveOrBootstrapPrimaryOwner(
-  supabase: SupabaseClient,
+  supabase: Pick<SupabaseClient, 'rpc'>,
   params: {
     uid: string;
     email: string;
@@ -51,85 +81,34 @@ async function resolveOrBootstrapPrimaryOwner(
 ): Promise<AuthenticatedAdmin> {
   const { uid, email, displayName, emailVerified, providerIds } = params;
 
-  const { data: existingLock, error: lockReadError } = await supabase
-    .from('store_meta')
-    .select('id, primary_owner_uid, primary_owner_email')
-    .eq('id', 'owner_lock')
-    .maybeSingle();
-
-  if (lockReadError) {
-    throw new ApiError(500, 'OWNER_LOCK_READ_FAILED', lockReadError.message);
+  const check = evaluateOwnerBootstrap({
+    callerUid: uid,
+    callerEmail: email,
+    emailVerified,
+    userDisabled: false,
+    providerIds,
+    lockExists: false,
+  });
+  if (check.allowed === false) {
+    throw new ApiError(403, `BOOTSTRAP_${check.reason}`, `Owner bootstrap rejected: ${check.reason}`);
   }
 
-  if (existingLock) {
-    if (!validateOwnerUidPin(existingLock.primary_owner_uid, uid)) {
-      throw new ApiError(403, 'PRIMARY_OWNER_UID_MISMATCH', 'Primary owner UID mismatch.');
-    }
-  } else {
-    const check = evaluateOwnerBootstrap({
-      callerUid: uid,
-      callerEmail: email,
-      emailVerified,
-      userDisabled: false,
-      providerIds,
-      lockExists: false,
-    });
-    if (check.allowed === false) {
-      throw new ApiError(403, `BOOTSTRAP_${check.reason}`, `Owner bootstrap rejected: ${check.reason}`);
-    }
+  const { data, error } = await supabase.rpc('bootstrap_primary_owner_atomic', {
+    p_actor_uid: uid,
+    p_email: email,
+    p_display_name: displayName,
+    p_expected_owner_email: getPrimaryOwnerEmail(),
+  });
 
-    const { error: insertLockError } = await supabase.from('store_meta').insert({
-      id: 'owner_lock',
-      primary_owner_uid: uid,
-      primary_owner_email: email,
-    });
-
-    if (insertLockError) {
-      // Handle concurrent first login race cleanly
-      const { data: raceLock } = await supabase
-        .from('store_meta')
-        .select('primary_owner_uid')
-        .eq('id', 'owner_lock')
-        .maybeSingle();
-      if (!raceLock || !validateOwnerUidPin(raceLock.primary_owner_uid, uid)) {
-        throw new ApiError(403, 'PRIMARY_OWNER_UID_MISMATCH', 'Primary owner already locked to another UID.');
-      }
-    } else {
-      await writeAuditLog(
-        supabase,
-        {
-          actorUid: uid,
-          actorEmail: email,
-          actorRole: 'OWNER',
-          action: 'OWNER_BOOTSTRAPPED',
-          targetType: 'admin_users',
-          targetId: uid,
-          summary: `Primary owner ${email} initialized and pinned (one-time lock)`,
-        },
-        { critical: true }
-      );
-    }
+  if (error) {
+    mapOwnerBootstrapRpcError(error);
   }
 
-  const nowIso = new Date().toISOString();
-  await supabase.from('admin_users').upsert(
-    {
-      uid,
-      email,
-      display_name: displayName || email.split('@')[0] || 'Owner',
-      role: 'OWNER',
-      status: 'active',
-      permissions: FULL_OWNER_PERMISSIONS,
-      updated_at: nowIso,
-      last_login_at: nowIso,
-    },
-    { onConflict: 'uid' }
-  );
-
+  const payload = (data || {}) as { displayName?: string };
   return {
     uid,
     email,
-    displayName,
+    displayName: String(payload.displayName || displayName || email.split('@')[0] || 'Owner'),
     role: 'OWNER',
     permissions: { ...FULL_OWNER_PERMISSIONS },
     isPrimaryOwner: true,
@@ -137,111 +116,53 @@ async function resolveOrBootstrapPrimaryOwner(
 }
 
 async function acceptMatchingPendingInvitation(
-  supabase: SupabaseClient,
+  supabase: Pick<SupabaseClient, 'rpc'>,
   params: {
     uid: string;
     email: string;
     displayName: string;
-    existingAdminStatus?: string;
   }
 ): Promise<{
   role: AdminRole;
   permissions: AdminPermissions;
+  displayName: string;
   invitedBy: string;
 } | null> {
-  const { data: invites, error } = await supabase
-    .from('admin_invitations')
-    .select('*')
-    .ilike('email', params.email)
-    .eq('status', 'pending')
-    .order('created_at', { ascending: false })
-    .limit(5);
+  const { data, error } = await supabase.rpc('accept_admin_invitation_atomic', {
+    p_actor_uid: params.uid,
+    p_email: params.email,
+    p_display_name: params.displayName,
+  });
 
-  if (error || !invites || invites.length === 0) {
+  if (error) {
+    mapInviteAcceptRpcError(error);
+  }
+
+  const res = (data || {}) as {
+    accepted?: boolean;
+    role?: unknown;
+    permissions?: unknown;
+    displayName?: unknown;
+    invitedBy?: unknown;
+  };
+
+  if (!res.accepted) {
     return null;
   }
 
-  const nowMs = Date.now();
-  for (const inv of invites) {
-    const expiresAtMs = inv.expires_at ? Date.parse(String(inv.expires_at)) : null;
-    const check = evaluateInvitationAcceptance({
-      callerEmail: params.email,
-      inviteEmail: String(inv.email || ''),
-      inviteStatus: inv.status,
-      inviteRole: inv.role,
-      expiresAtMs: Number.isNaN(expiresAtMs ?? Number.NaN) ? null : expiresAtMs,
-      existingAdminStatus: params.existingAdminStatus,
-      nowMs,
-    });
-
-    if (check.allowed === false) {
-      if (check.reason === 'INVITE_EXPIRED') {
-        await supabase
-          .from('admin_invitations')
-          .update({ status: 'expired' })
-          .eq('id', inv.id);
-      } else if (check.reason === 'ADMIN_REVOKED_OR_DISABLED') {
-        throw new ApiError(403, 'ADMIN_REVOKED_OR_DISABLED', 'Administrator account is revoked or disabled.');
-      }
-      continue;
-    }
-
-    const acceptedRole = check.role;
-    const cleanPermissions = sanitizeAdminPermissions(inv.permissions, acceptedRole);
-    const nowIso = new Date().toISOString();
-
-    const { error: acceptError } = await supabase
-      .from('admin_invitations')
-      .update({ status: 'accepted' })
-      .eq('id', inv.id)
-      .eq('status', 'pending');
-
-    if (acceptError) continue;
-
-    const resolvedDisplayName =
-      String(inv.display_name || '').trim() || params.displayName || params.email.split('@')[0];
-
-    const { error: upsertErr } = await supabase.from('admin_users').upsert(
-      {
-        uid: params.uid,
-        email: params.email,
-        display_name: resolvedDisplayName.slice(0, 120),
-        role: acceptedRole,
-        status: 'active',
-        permissions: cleanPermissions,
-        invited_by: String(inv.invited_by_email || ''),
-        updated_at: nowIso,
-        last_login_at: nowIso,
-      },
-      { onConflict: 'uid' }
-    );
-
-    if (upsertErr) {
-      throw new ApiError(500, 'ADMIN_ACTIVATION_FAILED', upsertErr.message);
-    }
-
-    await writeAuditLog(
-      supabase,
-      {
-        actorUid: params.uid,
-        actorEmail: params.email,
-        actorRole: acceptedRole,
-        action: 'ADMIN_INVITATION_ACCEPTED',
-        targetType: 'admin_users',
-        targetId: params.uid,
-        summary: `${params.email} accepted role ${acceptedRole}`,
-      },
-      { critical: true }
-    );
-
-    return {
-      role: acceptedRole,
-      permissions: cleanPermissions,
-      invitedBy: String(inv.invited_by_email || ''),
-    };
+  if (!isValidDelegatedRole(res.role)) {
+    throw new ApiError(403, 'INVITE_INVALID_ROLE', 'Accepted invitation has an unsupported role.');
   }
 
-  return null;
+  const acceptedRole = res.role;
+  const cleanPermissions = sanitizeAdminPermissions(res.permissions, acceptedRole);
+
+  return {
+    role: acceptedRole,
+    permissions: cleanPermissions,
+    displayName: String(res.displayName || params.displayName || params.email.split('@')[0] || ''),
+    invitedBy: String(res.invitedBy || ''),
+  };
 }
 
 export async function verifyAdminRequest(
@@ -316,7 +237,7 @@ export async function verifyAdminRequest(
       admin = {
         uid: user.id,
         email,
-        displayName,
+        displayName: accepted.displayName,
         role: accepted.role,
         permissions: accepted.permissions,
         isPrimaryOwner: false,
@@ -325,7 +246,11 @@ export async function verifyAdminRequest(
       if (existingAdmin.status === 'revoked' || existingAdmin.status === 'disabled') {
         throw new ApiError(403, 'ADMIN_DISABLED', 'Administrator access is disabled or revoked.');
       }
-      const role = String(existingAdmin.role || 'SUPPORT_VIEWER') as AdminRole;
+      const rawRole = existingAdmin.role;
+      if (!isValidAdminRole(rawRole)) {
+        throw new ApiError(403, 'INVALID_ADMIN_ROLE', 'Unsupported administrator role.');
+      }
+      const role = rawRole;
       const permissions = sanitizeAdminPermissions(existingAdmin.permissions, role);
       await supabase
         .from('admin_users')

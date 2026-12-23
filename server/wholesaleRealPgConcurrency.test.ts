@@ -30,6 +30,7 @@ const MIGRATION_003 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/0
 const MIGRATION_004 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/004_phase2_review_corrections.sql'), 'utf8');
 const MIGRATION_005 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/005_phase2_financial_security_remediation.sql'), 'utf8');
 const MIGRATION_006 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/006_phase2_remaining_privilege_hardening.sql'), 'utf8');
+const MIGRATION_007 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/007_phase2_1_app_integration_remediation.sql'), 'utf8');
 const ROLLBACK_999 = fs.readFileSync(path.join(ROOT_DIR, 'supabase/migrations/999_rollback_wholesale_additive.sql'), 'utf8');
 
 const UID_OWNER = '11111111-1111-4111-8111-111111111111';
@@ -121,6 +122,7 @@ async function bootstrapRealPgSchema(client: Client, config: PgTestConnectionCon
   await client.query(MIGRATION_004);
   await client.query(MIGRATION_005);
   await client.query(MIGRATION_006);
+  await client.query(MIGRATION_007);
 
   await client.query(`
     INSERT INTO public.admin_users (uid, email, display_name, role, status) VALUES
@@ -1484,7 +1486,148 @@ describe(
       await assert.rejects(conn1.query(`DELETE FROM public.sales_orders WHERE id = $1`, [soId]), /SALES_ORDER_DELETE_FORBIDDEN/);
     });
 
-    it('11. Live-DB Rollback Protection + Clean 001..006 -> 999 -> 001..006 Real PostgreSQL 15.20 Verification', async () => {
+    it('12. Phase 2.1 Application Integration: Concurrent Invite/Driver Provisioning, WAREHOUSE_EMPLOYEE Units, Audit Atomicity & FK 23503', async () => {
+      if (!PG_RESOLUTION.runnable) return;
+
+      // 1. WAREHOUSE_EMPLOYEE allowed on product_units RPCs while DRIVER rejected
+      const whUnit = await conn1.query<{ res: { unitId: string } }>(
+        `SELECT public.upsert_product_unit_atomic($1::uuid, 'prod-pg-so', 'باكت 6', 'Pack 6', 6, 14000, 'BAR-PG-WH-6', false, true, 'pu-pg-wh-6', 'pg-007-wh-pu') AS res`,
+        [UID_WAREHOUSE]
+      );
+      assert.equal(whUnit.rows[0].res.unitId, 'pu-pg-wh-6');
+
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.upsert_product_unit_atomic($1::uuid, 'prod-pg-so', 'مرفوض', 'Fail', 2, 5000, '', false, true, 'pu-pg-drv-fail', 'pg-007-drv-fail')`,
+          [UID_DRIVER_1]
+        ),
+        /FORBIDDEN_ROLE:DRIVER/
+      );
+
+      const whDeact = await conn1.query<{ res: { isActive: boolean } }>(
+        `SELECT public.deactivate_product_unit_atomic($1::uuid, 'pu-pg-wh-6', 'PG warehouse unit retire', 'pg-007-wh-deact') AS res`,
+        [UID_WAREHOUSE]
+      );
+      assert.equal(whDeact.rows[0].res.isActive, false);
+
+      // 2. Concurrent DRIVER invite acceptance across conn1 & conn2 -> exact 1 accepted, 1 false, 1 driver row, 1 audit log
+      const uidRaceDriver = '88888888-8888-4888-8888-888888888890';
+      await conn1.query(
+        `SELECT public.create_admin_invitation_atomic($1::uuid, 'pg-inv-drv-race', 'drv.race@example.com', 'سائق السباق', 'DRIVER', '{"manageAdmins":true,"manageProducts":true}'::jsonb, now() + interval '7 days', 'owner@example.com', '01077788899', 'نقل سباق', 'pg-idem-inv-race')`,
+        [UID_OWNER]
+      );
+
+      const acceptRace = await Promise.all([
+        conn1.query<{ res: { accepted: boolean; driverId?: string; permissions?: Record<string, boolean> } }>(
+          `SELECT public.accept_admin_invitation_atomic($1::uuid, 'drv.race@example.com', 'سائق السباق') AS res`,
+          [uidRaceDriver]
+        ),
+        conn2.query<{ res: { accepted: boolean; driverId?: string; permissions?: Record<string, boolean> } }>(
+          `SELECT public.accept_admin_invitation_atomic($1::uuid, 'drv.race@example.com', 'سائق السباق') AS res`,
+          [uidRaceDriver]
+        ),
+      ]);
+
+      const acceptedResults = acceptRace.filter((r) => r.rows[0].res.accepted === true);
+      const rejectedOrNoopResults = acceptRace.filter((r) => r.rows[0].res.accepted === false);
+      assert.equal(acceptedResults.length, 1);
+      assert.equal(rejectedOrNoopResults.length, 1);
+      assert.equal(acceptedResults[0].rows[0].res.permissions?.manageProducts, false);
+
+      const drvCount = await conn3.query<{ c: string; active: boolean }>(
+        `SELECT count(*)::text AS c, bool_and(is_active) AS active FROM public.drivers WHERE user_uid = $1::uuid`,
+        [uidRaceDriver]
+      );
+      assert.equal(drvCount.rows[0].c, '1');
+      assert.equal(drvCount.rows[0].active, true);
+
+      // Role update to ACCOUNTANT deactivates driver row atomically; revoke keeps disabled/revoked
+      await conn1.query(
+        `SELECT public.update_admin_user_role_atomic($1::uuid, $2::uuid, 'ACCOUNTANT', '{"viewAuditLogs":true}'::jsonb, 'active', 'owner@example.com', NULL, '', '', 'pg-idem-role-acc')`,
+        [UID_OWNER, uidRaceDriver]
+      );
+      const drvAfterRoleChange = await conn3.query<{ is_active: boolean }>(
+        `SELECT is_active FROM public.drivers WHERE user_uid = $1::uuid`,
+        [uidRaceDriver]
+      );
+      assert.equal(drvAfterRoleChange.rows[0].is_active, false);
+
+      // 3. Simulated audit trigger rollback proves domain + audit + idempotency execute in 1 transaction
+      await conn1.query(`
+        CREATE OR REPLACE FUNCTION public.test_pg_fail_audit_fn()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        BEGIN
+          IF NEW.action IN ('ORDER_STATUS_UPDATED', 'PRODUCT_FLAGS_UPDATED') THEN
+            RAISE EXCEPTION 'PG_SIMULATED_AUDIT_FAILURE';
+          END IF;
+          RETURN NEW;
+        END;
+        $$;
+        DROP TRIGGER IF EXISTS trg_pg_test_fail_audit ON public.audit_logs;
+        CREATE TRIGGER trg_pg_test_fail_audit
+          BEFORE INSERT ON public.audit_logs
+          FOR EACH ROW EXECUTE FUNCTION public.test_pg_fail_audit_fn();
+      `);
+      try {
+        await assert.rejects(
+          conn1.query(
+            `SELECT public.update_admin_order_status_atomic($1::uuid, 'ord-pg-inflight', 'confirmed', 'Should rollback', 'pg-idem-ord-rb')`,
+            [UID_OWNER]
+          ),
+          /PG_SIMULATED_AUDIT_FAILURE/
+        );
+        const ordStatus = await conn2.query<{ status: string }>(
+          `SELECT status FROM public.orders WHERE id = 'ord-pg-inflight'`
+        );
+        assert.equal(ordStatus.rows[0].status, 'new');
+      } finally {
+        await conn1.query(`
+          DROP TRIGGER IF EXISTS trg_pg_test_fail_audit ON public.audit_logs;
+          DROP FUNCTION IF EXISTS public.test_pg_fail_audit_fn();
+        `);
+      }
+
+      // 4. Successful order status + idempotency replay + product flags cutover gate + referenced product 23503
+      const ordOk = await conn1.query<{ res: { status: string; deduplicated: boolean } }>(
+        `SELECT public.update_admin_order_status_atomic($1::uuid, 'ord-pg-inflight', 'preparing', 'تجهيز الطلب', 'pg-idem-ord-ok') AS res`,
+        [UID_SALES]
+      );
+      assert.equal(ordOk.rows[0].res.status, 'preparing');
+      assert.equal(ordOk.rows[0].res.deduplicated, false);
+
+      const ordReplay = await conn2.query<{ res: { deduplicated: boolean; status: string } }>(
+        `SELECT public.update_admin_order_status_atomic($1::uuid, 'ord-pg-inflight', 'delivered', 'Duplicate key', 'pg-idem-ord-ok') AS res`,
+        [UID_SALES]
+      );
+      assert.equal(ordReplay.rows[0].res.deduplicated, true);
+      assert.equal(ordReplay.rows[0].res.status, 'preparing');
+
+      await assert.rejects(
+        conn1.query(
+          `SELECT public.update_product_flags_atomic($1::uuid, 'prod-pg-so', NULL, false, NULL, NULL, NULL, 'pg-idem-flag-fail')`,
+          [UID_OWNER]
+        ),
+        /LEGACY_STOCK_WRITE_RETIRED/
+      );
+
+      await conn1.query(
+        `SELECT public.update_product_flags_atomic($1::uuid, 'prod-pg-so', NULL, NULL, true, NULL, NULL, 'pg-idem-flag-ok')`,
+        [UID_WAREHOUSE]
+      );
+      const featCheck = await conn3.query<{ is_featured: boolean }>(
+        `SELECT is_featured FROM public.products WHERE id = 'prod-pg-so'`
+      );
+      assert.equal(featCheck.rows[0].is_featured, true);
+
+      await assert.rejects(
+        conn1.query(`DELETE FROM public.products WHERE id = 'prod-pg-so'`),
+        (err: any) => err?.code === '23503' || err?.code === '23001'
+      );
+    });
+
+    it('11. Live-DB Rollback Protection + Clean 001..007 -> 999 -> 001..007 Real PostgreSQL 15.20 Verification', async () => {
       if (!PG_RESOLUTION.runnable) return;
       // Live wholesale DB must refuse rollback
       try {
@@ -1493,7 +1636,7 @@ describe(
         await conn1.query('ROLLBACK').catch(() => {});
       }
 
-      // Re-bootstrap clean disposable public schema with legacy snapshot + 001..006 (zero financial rows) -> rollback 999 -> reapply 001..006
+      // Re-bootstrap clean disposable public schema with legacy snapshot + 001..007 (zero financial rows) -> rollback 999 -> reapply 001..007
       await verifyConnectedDisposableDatabase(conn1, PG_RESOLUTION.config);
       await conn1.query(`DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;`);
       await conn1.query(LEGACY_SCHEMA_SQL);
@@ -1515,6 +1658,7 @@ describe(
       await conn1.query(MIGRATION_004);
       await conn1.query(MIGRATION_005);
       await conn1.query(MIGRATION_006);
+      await conn1.query(MIGRATION_007);
 
       await conn1.query(ROLLBACK_999);
 
@@ -1523,6 +1667,7 @@ describe(
         prod_stock: number;
         roles_count: string;
         fn_count: string;
+        col_count: string;
       }>(
         `SELECT
            (SELECT count(*)::text FROM public.orders WHERE id = 'ord-rb-keep') AS ord_count,
@@ -1531,23 +1676,31 @@ describe(
            (SELECT count(*)::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
             WHERE n.nspname = 'public' AND p.proname IN (
               'create_sales_order_atomic', 'update_customer_credit_terms_atomic', 'upsert_driver_atomic',
-              'upsert_customer_price_atomic', 'upsert_product_unit_atomic', 'erp_is_product_unit_referenced'
-            )) AS fn_count`
+              'upsert_customer_price_atomic', 'upsert_product_unit_atomic', 'erp_is_product_unit_referenced',
+              'bootstrap_primary_owner_atomic', 'accept_admin_invitation_atomic', 'create_admin_invitation_atomic',
+              'update_admin_user_role_atomic', 'revoke_admin_invitation_atomic', 'revoke_admin_user_access_atomic',
+              'update_admin_order_status_atomic', 'update_product_flags_atomic', 'erp_sanitize_admin_permissions'
+            )) AS fn_count,
+           (SELECT count(*)::text FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'admin_invitations'
+              AND column_name IN ('driver_phone', 'driver_vehicle_info')) AS col_count`
       );
       assert.deepEqual(postRollback.rows[0], {
         ord_count: '1',
         prod_stock: 30,
         roles_count: '0',
         fn_count: '0',
+        col_count: '0',
       });
 
-      // Re-apply 001..006 cleanly after rollback
+      // Re-apply 001..007 cleanly after rollback
       await conn1.query(MIGRATION_001);
       await conn1.query(MIGRATION_002);
       await conn1.query(MIGRATION_003);
       await conn1.query(MIGRATION_004);
       await conn1.query(MIGRATION_005);
       await conn1.query(MIGRATION_006);
+      await conn1.query(MIGRATION_007);
 
       const reapplied = await conn1.query<{ roles_count: string; fn_count: string }>(
         `SELECT
@@ -1555,10 +1708,13 @@ describe(
            (SELECT count(*)::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
             WHERE n.nspname = 'public' AND p.proname IN (
               'create_sales_order_atomic', 'update_customer_credit_terms_atomic', 'upsert_driver_atomic',
-              'upsert_customer_price_atomic', 'upsert_product_unit_atomic', 'erp_is_product_unit_referenced'
+              'upsert_customer_price_atomic', 'upsert_product_unit_atomic', 'erp_is_product_unit_referenced',
+              'bootstrap_primary_owner_atomic', 'accept_admin_invitation_atomic', 'create_admin_invitation_atomic',
+              'update_admin_user_role_atomic', 'revoke_admin_invitation_atomic', 'revoke_admin_user_access_atomic',
+              'update_admin_order_status_atomic', 'update_product_flags_atomic', 'erp_sanitize_admin_permissions'
             )) AS fn_count`
       );
-      assert.deepEqual(reapplied.rows[0], { roles_count: '2', fn_count: '6' });
+      assert.deepEqual(reapplied.rows[0], { roles_count: '2', fn_count: '15' });
     });
   }
 );

@@ -7,7 +7,8 @@ import {
 } from '../../src/constants/defaults';
 import type { Category, Coupon, Product, Promotion, StoreSettings } from '../../src/types/market';
 import { verifyAdminRequest, type AuthenticatedAdmin } from '../authMiddleware';
-import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
+import { assertNoForgedIdentityInputs } from '../erpTrustedActor';
+import { ApiError, getHeader, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
 import { normalizeCouponCode } from '../pricing';
 import { isValidDocId } from '../rbacLogic';
 import {
@@ -17,6 +18,11 @@ import {
   toStoreSettingsDbRow,
   writeAuditLog,
 } from '../supabaseAdmin';
+
+export interface AdminCatalogHandlerDeps {
+  verifyAdmin: (req: ApiRequest) => Promise<AuthenticatedAdmin>;
+  getSupabase: () => ReturnType<typeof getSupabaseAdmin>;
+}
 
 const APPEARANCE_KEYS = [
   'primary_color',
@@ -263,6 +269,10 @@ async function fetchCurrentInventoryWriteOwner(
   return resolveInventoryWriteOwner(data as Record<string, unknown> | null);
 }
 
+function isForeignKeyConflictError(error: { code?: string; message?: string } | null | undefined): boolean {
+  return error?.code === '23503' || error?.code === '23001';
+}
+
 function mapCatalogStockDbError(error: { code?: string; message?: string }, fallbackCode: string): never {
   const msg = error.message || '';
   if (msg.includes('LEGACY_INVENTORY_WRITE_BLOCKED') || msg.includes('DIRECT_BASE_STOCK_MUTATION_FORBIDDEN')) {
@@ -278,17 +288,40 @@ function mapCatalogStockDbError(error: { code?: string; message?: string }, fall
   throw new ApiError(500, fallbackCode, msg);
 }
 
-export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Promise<void> {
-  if (!['POST', 'PATCH', 'DELETE'].includes(req.method || '')) {
-    res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
-    return;
+function mapFlagsRpcError(error: { code?: string; message?: string }): never {
+  const msg = String(error?.message || 'Product flags update failed.');
+  if (msg.includes('PRODUCT_NOT_FOUND')) {
+    throw new ApiError(404, 'PRODUCT_NOT_FOUND', 'Product not found.');
   }
+  if (msg.includes('LEGACY_STOCK_WRITE_RETIRED')) {
+    throw new ApiError(
+      409,
+      'LEGACY_STOCK_WRITE_RETIRED',
+      'Availability of stock-tracked products is managed by wholesale ERP inventory after cutover.'
+    );
+  }
+  if (msg.includes('INVALID_FLAGS_PATCH')) {
+    throw new ApiError(400, 'INVALID_FLAGS_PATCH', 'At least one boolean flag is required.');
+  }
+  if (msg.includes('PERMISSION_DENIED') || msg.includes('FORBIDDEN_ROLE') || msg.includes('UNAUTHORIZED_ACTOR')) {
+    throw new ApiError(403, 'PERMISSION_DENIED', 'Permission manageProducts required.');
+  }
+  mapCatalogStockDbError(error, 'PRODUCT_FLAGS_UPDATE_FAILED');
+}
 
-  try {
-    const admin = await verifyAdminRequest(req);
-    const supabase = getSupabaseAdmin();
-    const body = (req.body || {}) as Record<string, unknown>;
-    const resource = String(body.resource || '');
+export function createAdminCatalogHandler(deps: AdminCatalogHandlerDeps) {
+  return async function handleAdminCatalogRequest(req: ApiRequest, res: ApiResponse): Promise<void> {
+    if (!['POST', 'PATCH', 'DELETE'].includes(req.method || '')) {
+      res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
+      return;
+    }
+
+    try {
+      assertNoForgedIdentityInputs(req, { allowTargetRoleField: false });
+      const admin = await deps.verifyAdmin(req);
+      const supabase = deps.getSupabase();
+      const body = (req.body || {}) as Record<string, unknown>;
+      const resource = String(body.resource || '');
 
     // ------------------------------------------------------------------------
     // 1. Store Settings / Appearance / Homepage Layout
@@ -426,7 +459,7 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
         if (!isValidDocId(id)) throw new ApiError(400, 'INVALID_ID', 'Valid category id required.');
         const { error } = await supabase.from('categories').delete().eq('id', id);
         if (error) {
-          if (error.code === '23503') {
+          if (isForeignKeyConflictError(error)) {
             throw new ApiError(
               409,
               'CATEGORY_HAS_PRODUCTS',
@@ -535,32 +568,39 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
           const id = String(body.id || '').trim();
           if (!isValidDocId(id)) throw new ApiError(400, 'INVALID_ID', 'Valid product id required.');
           const patch = (body.payload || {}) as Partial<Product>;
-          const updateRow: Record<string, unknown> = { updated_at: new Date().toISOString() };
-          if (typeof patch.isActive === 'boolean') updateRow.is_active = patch.isActive;
-          if (typeof patch.isAvailable === 'boolean') {
-            const inventoryOwner = await fetchCurrentInventoryWriteOwner(supabase);
-            if (inventoryOwner !== 'legacy_storefront') {
-              const { data: prodMeta } = await supabase
-                .from('products')
-                .select('track_stock')
-                .eq('id', id)
-                .maybeSingle();
-              if (prodMeta?.track_stock) {
-                throw new ApiError(
-                  409,
-                  'LEGACY_STOCK_WRITE_RETIRED',
-                  'Availability of stock-tracked products is managed by wholesale ERP inventory after cutover.'
-                );
-              }
-            }
-            updateRow.is_available = patch.isAvailable;
-          }
-          if (typeof patch.isFeatured === 'boolean') updateRow.is_featured = patch.isFeatured;
-          if (typeof patch.isPopular === 'boolean') updateRow.is_popular = patch.isPopular;
-          if (typeof patch.isNew === 'boolean') updateRow.is_new = patch.isNew;
+          const pIsActive = typeof patch.isActive === 'boolean' ? patch.isActive : null;
+          const pIsAvailable = typeof patch.isAvailable === 'boolean' ? patch.isAvailable : null;
+          const pIsFeatured = typeof patch.isFeatured === 'boolean' ? patch.isFeatured : null;
+          const pIsPopular = typeof patch.isPopular === 'boolean' ? patch.isPopular : null;
+          const pIsNew = typeof patch.isNew === 'boolean' ? patch.isNew : null;
 
-          const { error } = await supabase.from('products').update(updateRow).eq('id', id);
-          if (error) mapCatalogStockDbError(error, 'PRODUCT_FLAGS_UPDATE_FAILED');
+          if (
+            pIsActive === null &&
+            pIsAvailable === null &&
+            pIsFeatured === null &&
+            pIsPopular === null &&
+            pIsNew === null
+          ) {
+            throw new ApiError(400, 'INVALID_FLAGS_PATCH', 'At least one boolean product flag is required.');
+          }
+
+          const fromBody = typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '';
+          const fromHeader = (getHeader(req, 'x-idempotency-key') || '').trim();
+          const idempotencyKey = (fromBody || fromHeader).slice(0, 128);
+
+          const { error } = await supabase.rpc('update_product_flags_atomic', {
+            p_actor_uid: admin.uid,
+            p_product_id: id,
+            p_is_active: pIsActive,
+            p_is_available: pIsAvailable,
+            p_is_featured: pIsFeatured,
+            p_is_popular: pIsPopular,
+            p_is_new: pIsNew,
+            p_idempotency_key: idempotencyKey,
+          });
+          if (error) {
+            mapFlagsRpcError(error);
+          }
 
           res.status(200).json({ ok: true });
           return;
@@ -698,29 +738,99 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
         requireAnyPermission(admin, ['manageProducts']);
         if (action === 'bulk_delete') {
           const ids = Array.isArray(body.ids)
-            ? (body.ids as string[]).filter(isValidDocId).slice(0, 200)
+            ? Array.from(new Set((body.ids as unknown[]).filter(isValidDocId))).slice(0, 200)
             : [];
-          if (ids.length > 0) {
-            const { error } = await supabase.from('products').delete().in('id', ids);
-            if (error) throw new ApiError(500, 'BULK_DELETE_FAILED', error.message);
+          if (ids.length === 0) {
+            res.status(200).json({ ok: true, deletedIds: [], failed: [] });
+            return;
+          }
+
+          const deletedIds: string[] = [];
+          const failed: Array<{ id: string; code: string; message: string }> = [];
+
+          for (const id of ids) {
+            const { error } = await supabase.from('products').delete().eq('id', id);
+            if (!error) {
+              deletedIds.push(id);
+            } else if (isForeignKeyConflictError(error)) {
+              failed.push({
+                id,
+                code: 'PRODUCT_REFERENCED',
+                message: 'Cannot delete product because it is referenced by existing records.',
+              });
+            } else {
+              failed.push({
+                id,
+                code: 'PRODUCT_DELETE_FAILED',
+                message: error.message || 'Product deletion failed.',
+              });
+            }
+          }
+
+          if (deletedIds.length > 0) {
             await writeAuditLog(supabase, {
               actorUid: admin.uid,
               actorEmail: admin.email,
               actorRole: admin.role,
               action: 'PRODUCTS_BULK_DELETED',
               targetType: 'products',
-              targetId: ids.slice(0, 5).join(','),
-              summary: `Deleted ${ids.length} products`,
+              targetId: deletedIds.slice(0, 5).join(','),
+              summary: `Deleted ${deletedIds.length} product(s)${failed.length > 0 ? ` (${failed.length} failed)` : ''}`,
+              metadata: {
+                deletedIds,
+                failedCount: failed.length,
+                failedIds: failed.map((item) => item.id),
+              },
             });
           }
-          res.status(200).json({ ok: true });
+
+          if (failed.length === 0) {
+            res.status(200).json({ ok: true, deletedIds, failed: [] });
+            return;
+          }
+
+          if (deletedIds.length === 0) {
+            const allReferenced = failed.every((item) => item.code === 'PRODUCT_REFERENCED');
+            if (allReferenced) {
+              res.status(409).json({
+                error: 'PRODUCT_REFERENCED',
+                message: 'Selected products cannot be deleted because they are referenced by existing orders, invoices, stock movements, or purchases.',
+                deletedIds: [],
+                failed,
+              });
+              return;
+            }
+            res.status(500).json({
+              error: 'BULK_DELETE_FAILED',
+              message: failed[0]?.message || 'Bulk product deletion failed.',
+              deletedIds: [],
+              failed,
+            });
+            return;
+          }
+
+          res.status(207).json({
+            ok: false,
+            partial: true,
+            deletedIds,
+            failed,
+          });
           return;
         }
 
         const id = String(body.id || '').trim();
         if (!isValidDocId(id)) throw new ApiError(400, 'INVALID_ID', 'Valid product id required.');
         const { error } = await supabase.from('products').delete().eq('id', id);
-        if (error) throw new ApiError(500, 'PRODUCT_DELETE_FAILED', error.message);
+        if (error) {
+          if (isForeignKeyConflictError(error)) {
+            throw new ApiError(
+              409,
+              'PRODUCT_REFERENCED',
+              'Cannot delete a product referenced by orders, invoices, stock movements, or purchases.'
+            );
+          }
+          throw new ApiError(500, 'PRODUCT_DELETE_FAILED', error.message);
+        }
 
         await writeAuditLog(supabase, {
           actorUid: admin.uid,
@@ -1164,8 +1274,14 @@ export async function handleAdminCatalog(req: ApiRequest, res: ApiResponse): Pro
       }
     }
 
-    throw new ApiError(400, 'UNKNOWN_CATALOG_RESOURCE', 'Unsupported catalog operation.');
-  } catch (err) {
-    sendApiError(res, err);
-  }
+      throw new ApiError(400, 'UNKNOWN_CATALOG_RESOURCE', 'Unsupported catalog operation.');
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  };
 }
+
+export const handleAdminCatalog = createAdminCatalogHandler({
+  verifyAdmin: (req) => verifyAdminRequest(req),
+  getSupabase: getSupabaseAdmin,
+});

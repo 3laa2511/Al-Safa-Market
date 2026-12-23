@@ -362,6 +362,8 @@ export interface TranslationDictionary {
       priceErrorMsg: string;
       productSavedMsg: string;
       productDeletedMsg: string;
+      productReferencedError: string;
+      bulkDeletePartialError: string;
       bulkBarLabel: string;
       bulkSetVisible: string;
       bulkSetHidden: string;
@@ -629,6 +631,10 @@ export interface TranslationDictionary {
       restoreBtn: string;
       revokeBtn: string;
       ownerProtectedTag: string;
+      driverPhoneLabel: string;
+      driverVehicleLabel: string;
+      driverPermissionsLockedNote: string;
+      driverFieldsRequiredError: string;
       roles: Record<AdminRole, string>;
     };
     activity: {
@@ -1020,6 +1026,8 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         priceErrorMsg: 'تحقق من السعر (يجب أن يكون العرض أقل من السعر الأصلي)',
         productSavedMsg: 'تم حفظ بيانات المنتج بنجاح',
         productDeletedMsg: 'تم حذف المنتج بنجاح',
+        productReferencedError: 'لا يمكن حذف هذا المنتج لارتباطه بطلبات أو فواتير أو حركات مخزون أو مشتريات قائمة.',
+        bulkDeletePartialError: 'تم حذف {deleted} منتج، وتعذر حذف {failed} منتج لارتباطها بسجلات قائمة.',
         bulkBarLabel: 'إجراءات جماعية للمنتجات المحددة',
         bulkSetVisible: 'إظهار',
         bulkSetHidden: 'إخفاء',
@@ -1290,9 +1298,17 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         restoreBtn: 'استعادة',
         revokeBtn: 'سحب الصلاحية',
         ownerProtectedTag: 'المالك الأساسي (محمي)',
+        driverPhoneLabel: 'رقم هاتف السائق *',
+        driverVehicleLabel: 'بيانات المركبة / خط السير',
+        driverPermissionsLockedNote: 'حساب السائق مقيد تلقائيًا بصلاحيات التوصيل وتحصيل السائقين فقط.',
+        driverFieldsRequiredError: 'يجب إدخال الاسم الكامل ورقم الهاتف عند دعوة حساب سائق.',
         roles: {
           OWNER: 'المالك الأساسي (OWNER)',
           MANAGER: 'مدير المتجر (MANAGER)',
+          SALES_EMPLOYEE: 'موظف مبيعات (SALES_EMPLOYEE)',
+          WAREHOUSE_EMPLOYEE: 'موظف مخزون (WAREHOUSE_EMPLOYEE)',
+          ACCOUNTANT: 'محاسب (ACCOUNTANT)',
+          DRIVER: 'سائق توصيل (DRIVER)',
           CATALOG_EDITOR: 'محرر الكتالوج (CATALOG_EDITOR)',
           ORDER_MANAGER: 'مسؤول الطلبات (ORDER_MANAGER)',
           SUPPORT_VIEWER: 'مشاهد الدعم (SUPPORT_VIEWER)',
@@ -1685,6 +1701,8 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         priceErrorMsg: 'Invalid price (sale price must be lower than regular price)',
         productSavedMsg: 'Product saved successfully',
         productDeletedMsg: 'Product deleted successfully',
+        productReferencedError: 'Cannot delete this product because it is referenced by existing orders, invoices, stock movements, or purchases.',
+        bulkDeletePartialError: 'Deleted {deleted} product(s); {failed} product(s) could not be deleted because they are referenced by existing records.',
         bulkBarLabel: 'Bulk actions for selected items',
         bulkSetVisible: 'Show',
         bulkSetHidden: 'Hide',
@@ -1955,9 +1973,17 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
         restoreBtn: 'Restore',
         revokeBtn: 'Revoke',
         ownerProtectedTag: 'Primary Owner (Protected)',
+        driverPhoneLabel: 'Driver Phone *',
+        driverVehicleLabel: 'Vehicle / Route Info',
+        driverPermissionsLockedNote: 'Driver accounts are locked to delivery and driver handover scopes only.',
+        driverFieldsRequiredError: 'Driver full name and phone number are required when provisioning a driver.',
         roles: {
           OWNER: 'Primary Owner (OWNER)',
           MANAGER: 'Store Manager (MANAGER)',
+          SALES_EMPLOYEE: 'Sales Employee (SALES_EMPLOYEE)',
+          WAREHOUSE_EMPLOYEE: 'Warehouse Staff (WAREHOUSE_EMPLOYEE)',
+          ACCOUNTANT: 'Accountant (ACCOUNTANT)',
+          DRIVER: 'Delivery Driver (DRIVER)',
           CATALOG_EDITOR: 'Catalog Editor (CATALOG_EDITOR)',
           ORDER_MANAGER: 'Order Manager (ORDER_MANAGER)',
           SUPPORT_VIEWER: 'Support Viewer (SUPPORT_VIEWER)',

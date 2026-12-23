@@ -1,259 +1,286 @@
-import { verifyAdminRequest } from '../authMiddleware';
-import { ApiError, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
+import { verifyAdminRequest, type AuthenticatedAdmin } from '../authMiddleware';
+import { assertNoForgedIdentityInputs } from '../erpTrustedActor';
+import { ApiError, getHeader, sendApiError, type ApiRequest, type ApiResponse } from '../httpTypes';
 import {
+  getPrimaryOwnerEmail,
   INVITE_TTL_MS,
   isValidDelegatedRole,
   isValidInviteEmail,
   sanitizeAdminPermissions,
+  validateDriverProvisioningInput,
   validateRevokeInput,
   validateRoleUpdateInput,
 } from '../rbacLogic';
-import { getSupabaseAdmin, makeSafeId, writeAuditLog } from '../supabaseAdmin';
+import { getSupabaseAdmin, makeSafeId } from '../supabaseAdmin';
 
-export async function handleAdminTeam(req: ApiRequest, res: ApiResponse): Promise<void> {
-  if (!['POST', 'PATCH', 'DELETE'].includes(req.method || '')) {
-    res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
-    return;
+export interface AdminTeamHandlerDeps {
+  verifyAdmin: (req: ApiRequest) => Promise<AuthenticatedAdmin>;
+  getSupabase: () => ReturnType<typeof getSupabaseAdmin>;
+  createId?: (prefix: string) => string;
+}
+
+function resolveIdempotencyKey(req: ApiRequest, body: Record<string, unknown>): string {
+  const fromBody = typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '';
+  const fromHeader = (getHeader(req, 'x-idempotency-key') || '').trim();
+  return (fromBody || fromHeader).slice(0, 128);
+}
+
+function mapTeamRpcError(error: { message?: string }, fallbackCode: string): never {
+  const msg = String(error?.message || 'Team management error.');
+  if (msg.includes('UNAUTHORIZED_ACTOR') || msg.includes('FORBIDDEN_ROLE')) {
+    throw new ApiError(403, 'OWNER_REQUIRED', 'Owner privilege required.');
   }
+  if (msg.includes('INVALID_INVITE_EMAIL') || msg.includes('CANNOT_INVITE_PRIMARY_OWNER')) {
+    throw new ApiError(400, 'INVALID_INVITE_EMAIL', 'Valid non-primary-owner email required.');
+  }
+  if (msg.includes('INVALID_TARGET_ROLE')) {
+    throw new ApiError(400, 'INVALID_TARGET_ROLE', 'Invalid delegated admin role.');
+  }
+  if (msg.includes('INVALID_TARGET_UID') || msg.includes('INVALID_INVITATION_ID') || msg.includes('INVALID_ADMIN_STATUS')) {
+    throw new ApiError(400, 'invalid-argument', msg);
+  }
+  if (msg.includes('DRIVER_PROVISIONING_FIELDS_REQUIRED') || msg.includes('DRIVER_PHONE_REQUIRED')) {
+    throw new ApiError(
+      400,
+      'DRIVER_PROVISIONING_FIELDS_REQUIRED',
+      'Driver full name and valid phone number are required when provisioning a DRIVER.'
+    );
+  }
+  if (msg.includes('ADMIN_NOT_FOUND')) {
+    throw new ApiError(404, 'ADMIN_NOT_FOUND', 'Administrator record not found.');
+  }
+  if (msg.includes('INVITE_NOT_FOUND')) {
+    throw new ApiError(404, 'INVITE_NOT_FOUND', 'Invitation record not found.');
+  }
+  if (msg.includes('INVITE_NOT_PENDING')) {
+    throw new ApiError(409, 'INVITE_NOT_PENDING', 'Only pending invitations can be revoked.');
+  }
+  if (
+    msg.includes('SELF_MODIFICATION_FORBIDDEN') ||
+    msg.includes('SELF_REVOCATION_FORBIDDEN') ||
+    msg.includes('PRIMARY_OWNER_PROTECTED')
+  ) {
+    throw new ApiError(409, 'failed-precondition', msg);
+  }
+  throw new ApiError(500, fallbackCode, msg);
+}
 
-  try {
-    const actor = await verifyAdminRequest(req, { requireOwner: true });
-    const supabase = getSupabaseAdmin();
-    const body = (req.body || {}) as Record<string, unknown>;
-
-    // POST: Create invitation
-    if (req.method === 'POST') {
-      const rawEmail = body.email;
-      if (!isValidInviteEmail(rawEmail)) {
-        throw new ApiError(
-          400,
-          'INVALID_INVITE_EMAIL',
-          'Valid non-primary-owner email required.'
-        );
-      }
-      const targetEmail = rawEmail.trim().toLowerCase();
-      const role = body.role;
-      if (!isValidDelegatedRole(role)) {
-        throw new ApiError(400, 'INVALID_TARGET_ROLE', 'Invalid delegated admin role.');
-      }
-
-      const sanitizedPermissions = sanitizeAdminPermissions(body.permissions, role);
-      const displayName =
-        typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 120) : '';
-
-      // Supersede any existing pending invites for this email
-      await supabase
-        .from('admin_invitations')
-        .update({ status: 'revoked' })
-        .ilike('email', targetEmail)
-        .eq('status', 'pending');
-
-      const invitationId = makeSafeId('invite');
-      const expiresAt = new Date(Date.now() + INVITE_TTL_MS).toISOString();
-
-      const { error } = await supabase.from('admin_invitations').insert({
-        id: invitationId,
-        email: targetEmail,
-        display_name: displayName,
-        role,
-        permissions: sanitizedPermissions,
-        status: 'pending',
-        invited_by_email: actor.email,
-        expires_at: expiresAt,
-      });
-
-      if (error) throw new ApiError(500, 'INVITE_CREATE_FAILED', error.message);
-
-      await writeAuditLog(
-        supabase,
-        {
-          actorUid: actor.uid,
-          actorEmail: actor.email,
-          actorRole: actor.role,
-          action: 'ADMIN_INVITED',
-          targetType: 'admin_invitations',
-          targetId: invitationId,
-          summary: `Invited ${targetEmail} as ${role}`,
-        },
-        { critical: true }
-      );
-
-      res.status(200).json({ invitationId });
+export function createAdminTeamHandler(deps: AdminTeamHandlerDeps) {
+  return async function handleAdminTeamRequest(req: ApiRequest, res: ApiResponse): Promise<void> {
+    if (!['POST', 'PATCH', 'DELETE'].includes(req.method || '')) {
+      res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
       return;
     }
 
-    // PATCH: Update existing admin role/permissions/status
-    if (req.method === 'PATCH') {
-      const targetUidRaw = typeof body.targetUid === 'string' ? body.targetUid.trim() : '';
-      const preCheck = validateRoleUpdateInput({
-        actorUid: actor.uid,
-        targetUid: targetUidRaw,
-        targetEmail: undefined,
-        nextRole: body.role,
-        nextStatus: body.status,
-      });
-      if (preCheck.valid === false) {
-        throw new ApiError(
-          preCheck.code === 'invalid-argument' ? 400 : 409,
-          preCheck.code,
-          preCheck.message
-        );
-      }
+    try {
+      assertNoForgedIdentityInputs(req, { allowTargetRoleField: true });
+      const actor = await deps.verifyAdmin(req);
+      const supabase = deps.getSupabase();
+      const body = (req.body || {}) as Record<string, unknown>;
+      const idempotencyKey = resolveIdempotencyKey(req, body);
+      const nextId = deps.createId ?? makeSafeId;
 
-      const { data: targetRow, error: targetErr } = await supabase
-        .from('admin_users')
-        .select('uid, email')
-        .eq('uid', preCheck.targetUid)
-        .maybeSingle();
-
-      if (targetErr) throw new ApiError(500, 'ADMIN_LOOKUP_FAILED', targetErr.message);
-      if (!targetRow) throw new ApiError(404, 'ADMIN_NOT_FOUND', 'Administrator record not found.');
-
-      const fullCheck = validateRoleUpdateInput({
-        actorUid: actor.uid,
-        targetUid: preCheck.targetUid,
-        targetEmail: targetRow.email,
-        nextRole: body.role,
-        nextStatus: body.status,
-      });
-      if (fullCheck.valid === false) {
-        throw new ApiError(
-          fullCheck.code === 'invalid-argument' ? 400 : 409,
-          fullCheck.code,
-          fullCheck.message
-        );
-      }
-
-      const nextPermissions = sanitizeAdminPermissions(body.permissions, fullCheck.role);
-
-      const { error: updateErr } = await supabase
-        .from('admin_users')
-        .update({
-          role: fullCheck.role,
-          permissions: nextPermissions,
-          status: fullCheck.status,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('uid', fullCheck.targetUid);
-
-      if (updateErr) throw new ApiError(500, 'ADMIN_UPDATE_FAILED', updateErr.message);
-
-      await writeAuditLog(
-        supabase,
-        {
-          actorUid: actor.uid,
-          actorEmail: actor.email,
-          actorRole: actor.role,
-          action: 'ADMIN_ROLE_UPDATED',
-          targetType: 'admin_users',
-          targetId: fullCheck.targetUid,
-          summary: `Updated ${targetRow.email} -> ${fullCheck.role} (${fullCheck.status})`,
-        },
-        { critical: true }
-      );
-
-      res.status(200).json({ ok: true });
-      return;
-    }
-
-    // DELETE: Revoke pending invitation or active administrator
-    if (req.method === 'DELETE') {
-      const preCheck = validateRevokeInput({
-        actorUid: actor.uid,
-        targetUid: typeof body.targetUid === 'string' ? body.targetUid.trim() : body.targetUid,
-        invitationId:
-          typeof body.invitationId === 'string' ? body.invitationId.trim() : body.invitationId,
-      });
-      if (preCheck.valid === false) {
-        throw new ApiError(
-          preCheck.code === 'invalid-argument' ? 400 : 409,
-          preCheck.code,
-          preCheck.message
-        );
-      }
-
-      if (preCheck.mode === 'invitation') {
-        const { data: inv, error: invErr } = await supabase
-          .from('admin_invitations')
-          .select('id, status')
-          .eq('id', preCheck.id)
-          .maybeSingle();
-
-        if (invErr) throw new ApiError(500, 'INVITE_LOOKUP_FAILED', invErr.message);
-        if (!inv) throw new ApiError(404, 'INVITE_NOT_FOUND', 'Invitation record not found.');
-        if (inv.status !== 'pending') {
-          throw new ApiError(409, 'INVITE_NOT_PENDING', 'Only pending invitations can be revoked.');
+      // POST: Create invitation atomically with audit log
+      if (req.method === 'POST') {
+        const rawEmail = body.email;
+        if (!isValidInviteEmail(rawEmail)) {
+          throw new ApiError(
+            400,
+            'INVALID_INVITE_EMAIL',
+            'Valid non-primary-owner email required.'
+          );
+        }
+        const targetEmail = rawEmail.trim().toLowerCase();
+        const role = body.role;
+        if (!isValidDelegatedRole(role)) {
+          throw new ApiError(400, 'INVALID_TARGET_ROLE', 'Invalid delegated admin role.');
         }
 
-        const { error: revErr } = await supabase
-          .from('admin_invitations')
-          .update({ status: 'revoked' })
-          .eq('id', preCheck.id);
-        if (revErr) throw new ApiError(500, 'INVITE_REVOKE_FAILED', revErr.message);
+        const driverCheck = validateDriverProvisioningInput({
+          role,
+          displayName: body.displayName,
+          driverPhone: body.driverPhone,
+          driverVehicleInfo: body.driverVehicleInfo,
+          requireFieldsForDriver: role === 'DRIVER',
+        });
+        if (driverCheck.valid === false) {
+          throw new ApiError(400, driverCheck.code, driverCheck.message);
+        }
 
-        await writeAuditLog(
-          supabase,
-          {
-            actorUid: actor.uid,
-            actorEmail: actor.email,
-            actorRole: actor.role,
-            action: 'ADMIN_INVITE_REVOKED',
-            targetType: 'admin_invitations',
-            targetId: preCheck.id,
-            summary: `Revoked admin invitation ${preCheck.id}`,
-          },
-          { critical: true }
-        );
+        const sanitizedPermissions = sanitizeAdminPermissions(body.permissions, role);
+        const invitationId = nextId('invite');
+        const expiresAt = new Date(Date.now() + INVITE_TTL_MS).toISOString();
+
+        const { data, error } = await supabase.rpc('create_admin_invitation_atomic', {
+          p_actor_uid: actor.uid,
+          p_invitation_id: invitationId,
+          p_email: targetEmail,
+          p_display_name: driverCheck.displayName,
+          p_role: role,
+          p_permissions: sanitizedPermissions,
+          p_expires_at: expiresAt,
+          p_primary_owner_email: getPrimaryOwnerEmail(),
+          p_driver_phone: driverCheck.driverPhone,
+          p_driver_vehicle_info: driverCheck.driverVehicleInfo,
+          p_idempotency_key: idempotencyKey,
+        });
+
+        if (error) {
+          mapTeamRpcError(error, 'INVITE_CREATE_FAILED');
+        }
+
+        const result = (data || {}) as { invitationId?: string };
+        res.status(200).json({ invitationId: result.invitationId || invitationId });
+        return;
+      }
+
+      // PATCH: Update existing admin role/permissions/status (+ atomic driver linking)
+      if (req.method === 'PATCH') {
+        const targetUidRaw = typeof body.targetUid === 'string' ? body.targetUid.trim() : '';
+        const preCheck = validateRoleUpdateInput({
+          actorUid: actor.uid,
+          targetUid: targetUidRaw,
+          targetEmail: undefined,
+          nextRole: body.role,
+          nextStatus: body.status,
+        });
+        if (preCheck.valid === false) {
+          throw new ApiError(
+            preCheck.code === 'invalid-argument' ? 400 : 409,
+            preCheck.code,
+            preCheck.message
+          );
+        }
+
+        const { data: targetRow, error: targetErr } = await supabase
+          .from('admin_users')
+          .select('uid, email, display_name, phone')
+          .eq('uid', preCheck.targetUid)
+          .maybeSingle();
+
+        if (targetErr) throw new ApiError(500, 'ADMIN_LOOKUP_FAILED', targetErr.message);
+        if (!targetRow) throw new ApiError(404, 'ADMIN_NOT_FOUND', 'Administrator record not found.');
+
+        const fullCheck = validateRoleUpdateInput({
+          actorUid: actor.uid,
+          targetUid: preCheck.targetUid,
+          targetEmail: targetRow.email,
+          nextRole: body.role,
+          nextStatus: body.status,
+        });
+        if (fullCheck.valid === false) {
+          throw new ApiError(
+            fullCheck.code === 'invalid-argument' ? 400 : 409,
+            fullCheck.code,
+            fullCheck.message
+          );
+        }
+
+        const driverCheck = validateDriverProvisioningInput({
+          role: fullCheck.role,
+          displayName: body.displayName ?? targetRow.display_name,
+          driverPhone: body.driverPhone ?? targetRow.phone,
+          driverVehicleInfo: body.driverVehicleInfo,
+          requireFieldsForDriver: false,
+        });
+        if (driverCheck.valid === false) {
+          throw new ApiError(400, driverCheck.code, driverCheck.message);
+        }
+
+        const nextPermissions = sanitizeAdminPermissions(body.permissions, fullCheck.role);
+
+        const { error: rpcErr } = await supabase.rpc('update_admin_user_role_atomic', {
+          p_actor_uid: actor.uid,
+          p_target_uid: fullCheck.targetUid,
+          p_role: fullCheck.role,
+          p_permissions: nextPermissions,
+          p_status: fullCheck.status,
+          p_primary_owner_email: getPrimaryOwnerEmail(),
+          p_display_name:
+            typeof body.displayName === 'string' ? driverCheck.displayName : null,
+          p_driver_phone:
+            typeof body.driverPhone === 'string' ? driverCheck.driverPhone : '',
+          p_driver_vehicle_info:
+            typeof body.driverVehicleInfo === 'string' ? driverCheck.driverVehicleInfo : '',
+          p_idempotency_key: idempotencyKey,
+        });
+
+        if (rpcErr) {
+          mapTeamRpcError(rpcErr, 'ADMIN_UPDATE_FAILED');
+        }
 
         res.status(200).json({ ok: true });
         return;
       }
 
-      const { data: userRow, error: userErr } = await supabase
-        .from('admin_users')
-        .select('uid, email')
-        .eq('uid', preCheck.id)
-        .maybeSingle();
-
-      if (userErr) throw new ApiError(500, 'ADMIN_LOOKUP_FAILED', userErr.message);
-      if (!userRow) throw new ApiError(404, 'ADMIN_NOT_FOUND', 'Administrator record not found.');
-
-      const fullCheck = validateRevokeInput({
-        actorUid: actor.uid,
-        targetUid: preCheck.id,
-        targetEmail: userRow.email,
-      });
-      if (fullCheck.valid === false) {
-        throw new ApiError(409, fullCheck.code, fullCheck.message);
-      }
-
-      const { error: revUserErr } = await supabase
-        .from('admin_users')
-        .update({
-          status: 'revoked',
-          updated_at: new Date().toISOString(),
-        })
-        .eq('uid', preCheck.id);
-
-      if (revUserErr) throw new ApiError(500, 'ADMIN_REVOKE_FAILED', revUserErr.message);
-
-      await writeAuditLog(
-        supabase,
-        {
+      // DELETE: Revoke pending invitation or active administrator atomically
+      if (req.method === 'DELETE') {
+        const preCheck = validateRevokeInput({
           actorUid: actor.uid,
-          actorEmail: actor.email,
-          actorRole: actor.role,
-          action: 'ADMIN_ACCESS_REVOKED',
-          targetType: 'admin_users',
-          targetId: preCheck.id,
-          summary: `Revoked access for ${userRow.email}`,
-        },
-        { critical: true }
-      );
+          targetUid: typeof body.targetUid === 'string' ? body.targetUid.trim() : body.targetUid,
+          invitationId:
+            typeof body.invitationId === 'string' ? body.invitationId.trim() : body.invitationId,
+        });
+        if (preCheck.valid === false) {
+          throw new ApiError(
+            preCheck.code === 'invalid-argument' ? 400 : 409,
+            preCheck.code,
+            preCheck.message
+          );
+        }
 
-      res.status(200).json({ ok: true });
+        if (preCheck.mode === 'invitation') {
+          const { error: revErr } = await supabase.rpc('revoke_admin_invitation_atomic', {
+            p_actor_uid: actor.uid,
+            p_invitation_id: preCheck.id,
+            p_idempotency_key: idempotencyKey,
+          });
+          if (revErr) {
+            mapTeamRpcError(revErr, 'INVITE_REVOKE_FAILED');
+          }
+
+          res.status(200).json({ ok: true });
+          return;
+        }
+
+        const { data: userRow, error: userErr } = await supabase
+          .from('admin_users')
+          .select('uid, email')
+          .eq('uid', preCheck.id)
+          .maybeSingle();
+
+        if (userErr) throw new ApiError(500, 'ADMIN_LOOKUP_FAILED', userErr.message);
+        if (!userRow) throw new ApiError(404, 'ADMIN_NOT_FOUND', 'Administrator record not found.');
+
+        const fullCheck = validateRevokeInput({
+          actorUid: actor.uid,
+          targetUid: preCheck.id,
+          targetEmail: userRow.email,
+        });
+        if (fullCheck.valid === false) {
+          throw new ApiError(409, fullCheck.code, fullCheck.message);
+        }
+
+        const { error: revUserErr } = await supabase.rpc('revoke_admin_user_access_atomic', {
+          p_actor_uid: actor.uid,
+          p_target_uid: preCheck.id,
+          p_primary_owner_email: getPrimaryOwnerEmail(),
+          p_idempotency_key: idempotencyKey,
+        });
+
+        if (revUserErr) {
+          mapTeamRpcError(revUserErr, 'ADMIN_REVOKE_FAILED');
+        }
+
+        res.status(200).json({ ok: true });
+      }
+    } catch (err) {
+      sendApiError(res, err);
     }
-  } catch (err) {
-    sendApiError(res, err);
-  }
+  };
 }
+
+export const handleAdminTeam = createAdminTeamHandler({
+  verifyAdmin: (req) => verifyAdminRequest(req, { requireOwner: true }),
+  getSupabase: getSupabaseAdmin,
+});

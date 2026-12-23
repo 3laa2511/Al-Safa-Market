@@ -494,8 +494,13 @@ export const AdminProductsTab: React.FC<AdminProductsTabProps> = ({
       }
       onNotify('ok', t.admin.products.productDeletedMsg);
       setConfirmDelete(null);
-    } catch {
-      onNotify('err', t.admin.actionErrorGeneric);
+    } catch (err) {
+      if (err instanceof Error && err.message === 'PRODUCT_REFERENCED') {
+        onNotify('err', t.admin.products.productReferencedError);
+        setConfirmDelete(null);
+      } else {
+        onNotify('err', t.admin.actionErrorGeneric);
+      }
     } finally {
       setSaving(false);
     }
@@ -554,28 +559,41 @@ export const AdminProductsTab: React.FC<AdminProductsTabProps> = ({
   const handleBulkDelete = async () => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0 || bulkWorking) return;
-    const pathsToClean: string[] = [];
-    for (const id of ids) {
-      const prod = productsMap.get(id);
-      if (!prod) continue;
-      if (prod.imagePath) pathsToClean.push(prod.imagePath);
-      if (Array.isArray(prod.galleryImages)) {
-        for (const item of prod.galleryImages) {
-          if (item?.path) pathsToClean.push(item.path);
-        }
-      }
-    }
     setBulkWorking(true);
     try {
-      await bulkDeleteProducts(ids);
-      for (const storagePath of pathsToClean) {
-        void deleteStorageObjectByPath(storagePath);
+      const result = await bulkDeleteProducts(ids);
+      const deletedSet = new Set(result.deletedIds || []);
+      for (const id of deletedSet) {
+        const prod = productsMap.get(id);
+        if (!prod) continue;
+        if (prod.imagePath) void deleteStorageObjectByPath(prod.imagePath);
+        if (Array.isArray(prod.galleryImages)) {
+          for (const item of prod.galleryImages) {
+            if (item?.path) void deleteStorageObjectByPath(item.path);
+          }
+        }
       }
-      onNotify('ok', t.admin.products.productDeletedMsg);
-      setSelectedIds(new Set());
+      const failedIds = (result.failed || []).map((f) => f.id);
+      setSelectedIds(new Set(failedIds));
       setConfirmBulkDelete(false);
-    } catch {
-      onNotify('err', t.admin.actionErrorGeneric);
+      if (failedIds.length > 0) {
+        onNotify(
+          'err',
+          interpolate(t.admin.products.bulkDeletePartialError, {
+            deleted: deletedSet.size,
+            failed: failedIds.length,
+          })
+        );
+      } else {
+        onNotify('ok', t.admin.products.productDeletedMsg);
+      }
+    } catch (err) {
+      setConfirmBulkDelete(false);
+      if (err instanceof Error && err.message === 'PRODUCT_REFERENCED') {
+        onNotify('err', t.admin.products.productReferencedError);
+      } else {
+        onNotify('err', t.admin.actionErrorGeneric);
+      }
     } finally {
       setBulkWorking(false);
     }

@@ -14,7 +14,7 @@ import type {
   StoreSettings,
 } from '../src/types/market';
 import { ApiError } from './httpTypes';
-import { sanitizeAdminPermissions } from './rbacLogic';
+import { isValidAdminRole, sanitizeAdminPermissions } from './rbacLogic';
 
 let cachedAdminClient: SupabaseClient | null = null;
 let cachedKeySignature = '';
@@ -368,11 +368,13 @@ export function mapOrderRow(row: Record<string, unknown>): Order {
 }
 
 export function mapAdminUserRow(row: Record<string, unknown>): AdminUserRecord {
-  const role = String(row.role || 'SUPPORT_VIEWER') as AdminRole;
+  const rawRole = String(row.role || '');
+  const role: AdminRole = isValidAdminRole(rawRole) ? rawRole : 'SUPPORT_VIEWER';
   return {
     uid: String(row.uid),
     email: String(row.email || ''),
     displayName: String(row.display_name ?? ''),
+    phone: row.phone ? String(row.phone) : '',
     role,
     status: (row.status as AdminUserRecord['status']) || 'active',
     permissions: sanitizeAdminPermissions(row.permissions as AdminPermissions, role),
@@ -384,14 +386,19 @@ export function mapAdminUserRow(row: Record<string, unknown>): AdminUserRecord {
 }
 
 export function mapAdminInvitationRow(row: Record<string, unknown>): AdminInvitationRecord {
-  const role = String(row.role || 'SUPPORT_VIEWER') as AdminRole;
+  const rawRole = String(row.role || '');
+  const role: AdminRole = isValidAdminRole(rawRole) ? rawRole : 'SUPPORT_VIEWER';
   const rawStatus = String(row.status || 'pending');
   const status: AdminInvitationRecord['status'] =
-    rawStatus === 'accepted' || rawStatus === 'revoked' ? rawStatus : 'pending';
+    rawStatus === 'accepted' || rawStatus === 'revoked' || rawStatus === 'expired'
+      ? rawStatus
+      : 'pending';
   return {
     id: String(row.id),
     email: String(row.email || ''),
     displayName: String(row.display_name ?? ''),
+    driverPhone: row.driver_phone ? String(row.driver_phone) : '',
+    driverVehicleInfo: row.driver_vehicle_info ? String(row.driver_vehicle_info) : '',
     role,
     permissions: sanitizeAdminPermissions(row.permissions, role),
     status,
